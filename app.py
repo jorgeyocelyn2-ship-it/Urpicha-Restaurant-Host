@@ -816,7 +816,11 @@ def talma_users_delete_legacy():
 
 @app.get("/admin/scanners")
 def index():
-    return render_template("index.html")
+    rendered = render_template("index.html")
+    rendered = re.sub(r'<section class="system-card policia">[\s\S]*?</section>', "", rendered, count=1)
+    rendered = rendered.replace("Scanners de cuponeras", "Scanner de cuponeras")
+    rendered = rendered.replace("Selecciona TALMA o POLICÍA.", "Gestiona la captura de cuponeras TALMA.")
+    return rendered
 
 
 @app.get("/admin/<any(talma,policia):sistema>/")
@@ -1815,11 +1819,35 @@ def _police_session_value(person_id: int) -> str:
 
 
 def _police_page(title: str, body: str) -> str:
-    active = "people" if request.path.endswith("/usuarios") else "dashboard"
+    user_is_admin = orders_app.valid_session(request.cookies.get("admin_session"))
+    employee_cookie = request.cookies.get("restaurant_session")
+    nav_items = [
+        ("dashboard", "/admin/dashboard", "Dashboard"),
+        ("personas", "/admin/personas", "Personas y consumo"),
+        ("resumen_visual", "/admin/resumen", "Resumen visual"),
+        ("talma", "/admin/talma/", "TALMA"),
+        ("policia", "/admin/policia/", "POLICÍA"),
+        ("staff", "/admin/personal", "Personal"),
+        ("mesero", "/restaurante/mesa", "Mesa"),
+        ("caja", "/restaurante/caja", "Caja"),
+        ("cocina", "/restaurante/cocina", "Cocina"),
+        ("resumen", "/restaurante/resumen", "Resumen restaurante"),
+    ]
+    if user_is_admin:
+        visible_items, logout_url, caption = nav_items, "/admin/logout", "ADMINISTRACIÓN"
+    elif employee_cookie and orders_app.valid_employee_session(employee_cookie):
+        visible_items = [item for item in nav_items if orders_app.employee_has_permission(employee_cookie, item[0])]
+        logout_url, caption = "/admin/logout", "ADMINISTRACIÓN"
+    else:
+        visible_items, logout_url, caption = [item for item in nav_items if item[0] == "policia"], "/admin/policia/logout", "POLICÍA"
+    nav = "".join(
+        f'<a class="{"active" if key == "policia" else ""}" href="{href}">{label}</a>'
+        for key, href, label in visible_items
+    )
     return page(title, f'''<div class="police-layout"><aside class="police-sidebar">
-<a class="police-brand" href="/admin/policia/"><span class="police-mark">U</span><span>URPICHA<small>POLICÍA</small></span></a>
-<nav><a class="{'active' if active == 'dashboard' else ''}" href="/admin/policia/">Dashboard</a><a class="{'active' if active == 'people' else ''}" href="/admin/policia/usuarios">Personas</a></nav>
-<a class="police-logout" href="/admin/policia/logout">Cerrar sesión</a></aside><main class="police-main"><div class="police-content"><header><div class="police-kicker">PANEL POLICÍA</div><h1>{esc(title)}</h1></header>{body}</div></main></div>
+<a class="police-brand" href="/admin/dashboard"><span class="police-mark">U</span><span>URPICHA<small>{caption}</small></span></a>
+<nav aria-label="Navegación de administración">{nav}</nav>
+<a class="police-logout" href="{logout_url}">Cerrar sesión</a></aside><main class="police-main"><div class="police-content"><header><div class="police-kicker">PANEL POLICÍA</div><h1>{esc(title)}</h1></header>{body}</div></main></div>
 <style>
 .topbar{{display:none}}.police-layout{{min-height:100vh;display:grid;grid-template-columns:256px minmax(0,1fr)}}.police-sidebar{{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:22px;padding:24px 16px 18px;background:#142f3e;color:#f5f9fc}}.police-brand{{display:flex;align-items:center;gap:11px;min-height:54px;padding:0 8px 16px;border-bottom:1px solid rgba(229,240,248,.16);color:#fff;text-decoration:none;font-size:16px;font-weight:850;letter-spacing:.055em}}.police-brand small{{display:block;margin-top:3px;color:#a9c0ca;font-size:9px;letter-spacing:.14em}}.police-mark{{display:grid;place-items:center;width:36px;height:36px;border-radius:11px;background:#1d637a;font-weight:900}}.police-sidebar nav{{display:grid;gap:5px}}.police-sidebar nav a,.police-logout{{display:flex;align-items:center;min-height:42px;padding:10px 12px;border-radius:8px;color:#e5eef4;text-decoration:none;font-size:14px;font-weight:650}}.police-sidebar nav a.active,.police-sidebar nav a:hover,.police-logout:hover{{background:#2b5267;color:#fff}}.police-logout{{margin-top:auto;border-top:1px solid rgba(229,240,248,.16);border-radius:0;padding-top:14px}}.police-main{{min-width:0}}.police-content{{max-width:1420px;margin:0 auto;padding:30px clamp(18px,3vw,42px) 48px}}.police-content header{{margin-bottom:20px}}.police-kicker{{font-size:10px;font-weight:850;letter-spacing:.16em;color:#557282}}.police-content h1{{margin:2px 0 0;font-size:clamp(25px,2.2vw,32px)}}.police-card{{padding:22px 24px;margin-bottom:16px;background:#fff;border:1px solid #dfe6eb;border-radius:16px;box-shadow:0 5px 18px rgba(20,47,62,.05)}}.police-card h2{{margin-top:0;color:#203849}}.police-form{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}.police-form label{{display:block;font-weight:700;margin-bottom:6px}}.police-form input{{box-sizing:border-box;width:100%}}.police-actions{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;grid-column:1/-1}}.police-table-wrap{{overflow:auto;border:1px solid #dfe6eb;border-radius:12px}}.police-table-wrap table{{width:100%;min-width:650px;border-collapse:collapse}}.police-table-wrap th,.police-table-wrap td{{padding:10px 12px;border-bottom:1px solid #e5eaee;text-align:left;white-space:nowrap}}.police-table-wrap th{{background:#edf3f6;color:#203849}}.police-kpis{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}}.police-kpi{{padding:20px;background:#fff;border:1px solid #dfe6eb;border-radius:16px}}.police-kpi b{{display:block;margin-top:5px;font-size:30px;color:#1d637a}}@media(max-width:760px){{.police-layout{{display:flex;flex-direction:column}}.police-sidebar{{position:static;height:auto;padding:12px 14px;gap:10px}}.police-brand{{min-height:40px;padding:0 7px 10px}}.police-sidebar nav{{grid-template-columns:repeat(2,minmax(0,1fr))}}.police-logout{{margin-top:0;padding-top:8px}}.police-content{{padding:18px 14px 30px}}.police-card{{padding:18px 16px}}.police-form{{grid-template-columns:1fr}}}}
 </style>''', show_topbar=False)
@@ -1865,6 +1893,7 @@ def police_logout():
     return response
 
 
+@app.get("/admin/policia/")
 @app.get("/admin/policia/usuarios")
 def police_people_page():
     with orders_app.db() as conn:
@@ -1872,7 +1901,7 @@ def police_people_page():
     rows = "".join(f'''<tr><td>{esc(p["surnames"])}</td><td>{esc(p["given_names"])}</td><td><b>{esc(p["username"])}</b></td><td>{"Activo" if p["active"] else "Inactivo"}</td><td><form method="post" action="/admin/policia/usuarios/estado"><input type="hidden" name="id" value="{p["id"]}"><button class="btn secondary">{"Desactivar" if p["active"] else "Activar"}</button></form></td></tr>''' for p in people) or '<tr><td colspan="5">No hay personas registradas.</td></tr>'
     feedback = '<p class="notice success">Persona añadida. Su contraseña inicial es 2026.</p>' if request.args.get("ok") else (f'<p class="notice error">{esc(request.args.get("error"))}</p>' if request.args.get("error") else "")
     body = f'''{feedback}<section class="police-card"><h2>Añadir persona manualmente</h2><form class="police-form" method="post" action="/admin/policia/usuarios"><div><label>Apellidos</label><input name="apellidos" required maxlength="100"></div><div><label>Nombres</label><input name="nombres" required maxlength="100"></div><div class="police-actions"><button>Añadir persona</button><span class="muted">El usuario será el primer apellido y la contraseña inicial será 2026.</span></div></form></section><section class="police-card"><h2>Base de datos de personas ({len(people)})</h2><div class="police-table-wrap"><table><thead><tr><th>Apellidos</th><th>Nombres</th><th>Usuario</th><th>Estado</th><th>Acción</th></tr></thead><tbody>{rows}</tbody></table></div></section>'''
-    return _police_page("Personas y accesos", body)
+    return _police_page("Panel de Policía", body)
 
 
 @app.post("/admin/policia/usuarios")
@@ -3305,7 +3334,9 @@ def _protect_scanner_admin():
         if (orders_app.valid_session(request.cookies.get("admin_session"))
                 or orders_app.valid_police_session(request.cookies.get("police_session"))
                 or orders_app.employee_has_permission(request.cookies.get("restaurant_session"), "policia")):
-            return None
+            if path in ("/admin/policia/", "/admin/policia/usuarios", "/admin/policia/usuarios/estado"):
+                return None
+            return redirect("/admin/policia/")
         return redirect("/admin/policia/login")
     if path.startswith("/admin/talma"):
         if (orders_app.valid_session(request.cookies.get("admin_session"))
@@ -3313,6 +3344,11 @@ def _protect_scanner_admin():
             return None
         return redirect("/admin")
     if path.startswith(("/admin/scanners", "/admin/scanner-imagen", "/admin/scanner-diagnostico")):
+        if path.startswith("/admin/scanners"):
+            if (orders_app.valid_session(request.cookies.get("admin_session"))
+                    or orders_app.employee_has_permission(request.cookies.get("restaurant_session"), "talma")):
+                return None
+            return redirect("/admin")
         if (orders_app.valid_session(request.cookies.get("admin_session"))
                 or orders_app.employee_has_permission(request.cookies.get("restaurant_session"), "talma")
                 or orders_app.valid_police_session(request.cookies.get("police_session"))
