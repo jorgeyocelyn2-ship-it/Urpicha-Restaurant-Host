@@ -152,6 +152,56 @@ def verify_talma_password(password: str, password_hash: str, password_salt: str)
         return False
 
 
+def police_username(full_name: str) -> str:
+    """Return the first surname as a simple, accent-insensitive login name."""
+    first = str(full_name or "").strip().split(maxsplit=1)[0] if str(full_name or "").strip() else ""
+    return normalize_key(first).replace(" ", "")
+
+
+def employee_from_session(value: str | None):
+    if not value:
+        return None
+    try:
+        uid, expires, signature = value.split(":")
+        payload = f"{uid}:{expires}"
+        expected = hmac.new(CONFIG["secret_key"].encode(), payload.encode(), hashlib.sha256).hexdigest()
+        if int(expires) < time.time() or not hmac.compare_digest(signature, expected):
+            return None
+        with db() as conn:
+            return conn.execute("SELECT * FROM restaurant_employees WHERE id=? AND active=1", (uid,)).fetchone()
+    except (ValueError, TypeError):
+        return None
+
+
+def valid_employee_session(value: str | None) -> bool:
+    return employee_from_session(value) is not None
+
+
+def employee_has_permission(value: str | None, permission: str) -> bool:
+    employee = employee_from_session(value)
+    if not employee:
+        return False
+    try:
+        return permission in json.loads(employee["permissions"])
+    except (TypeError, ValueError):
+        return False
+
+
+def valid_police_session(value: str | None) -> bool:
+    if not value:
+        return False
+    try:
+        uid, expires, signature = value.split(":")
+        payload = f"policia:{uid}:{expires}"
+        expected = hmac.new(CONFIG["secret_key"].encode(), payload.encode(), hashlib.sha256).hexdigest()
+        if int(expires) < time.time() or not hmac.compare_digest(signature, expected):
+            return False
+        with db() as conn:
+            return conn.execute("SELECT 1 FROM police_people WHERE id=? AND active=1", (uid,)).fetchone() is not None
+    except (ValueError, TypeError):
+        return False
+
+
 def preserve_legacy_manual_users_table(conn: sqlite3.Connection) -> None:
     """Keep pre-DNI manual-user rows instead of dropping the legacy table."""
     exists = conn.execute(
@@ -246,6 +296,17 @@ def init_db() -> None:
                 display_name TEXT NOT NULL, password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
                 role TEXT NOT NULL CHECK(role IN ('mesero','caja','cocina')),
                 permissions TEXT NOT NULL DEFAULT '[]', active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS police_people (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                full_name TEXT NOT NULL,
+                surnames TEXT NOT NULL DEFAULT '',
+                given_names TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                password_salt TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS restaurant_app_settings (
@@ -468,6 +529,30 @@ def init_db() -> None:
         "INSERT OR IGNORE INTO order_settings(id, closing_time, manual_open_date, manual_closed, updated_at) VALUES(1, ?, '', 0, ?)",
         (str(CONFIG.get("order_deadline", "11:30")), datetime.now().isoformat(timespec="seconds")),
         )
+        police_columns = {row["name"] for row in conn.execute("PRAGMA table_info(police_people)")}
+        if "surnames" not in police_columns:
+            conn.execute("ALTER TABLE police_people ADD COLUMN surnames TEXT NOT NULL DEFAULT ''")
+        if "given_names" not in police_columns:
+            conn.execute("ALTER TABLE police_people ADD COLUMN given_names TEXT NOT NULL DEFAULT ''")
+        police_seed = [
+            "CONTRERAS ARCE Marylin E.", "DIAZ RODRIGUEZ Monica", "RODRIGUEZ PAREDES Giovanna",
+            "OSCCO PONGO Luis Daniel", "ALANOCA CONDORI Lides", "ANCCA ARAPA Jorge Luis",
+            "SANTOS TICONA Waldir", "CALLOSANI TINTAYA Cris", "ARUA TORRES Belinda",
+            "TORRES DIAZ Nadia", "GUEVARA VASQUEZ Luis", "VELAZCO NIÑA Judith Tatiana",
+            "HUARSAYA MAYTA Javier", "QUISPE QUISPE Sandra", "MAQUERA MANDAMIENTO Erickson",
+            "MARCA ALE Victor",
+        ]
+        for full_name in police_seed:
+            words = full_name.strip().split()
+            surnames, given_names = " ".join(words[:2]), " ".join(words[2:])
+            username = police_username(surnames)
+            if not conn.execute("SELECT 1 FROM police_people WHERE lower(full_name)=lower(?)", (full_name,)).fetchone():
+                salt = os.urandom(16)
+                digest = hashlib.pbkdf2_hmac("sha256", b"2026", salt, 180_000)
+                conn.execute(
+                    "INSERT INTO police_people(full_name,surnames,given_names,username,password_hash,password_salt,active,created_at) VALUES(?,?,?,?,?,?,1,?)",
+                    (full_name, surnames, given_names, username, digest.hex(), salt.hex(), now_iso()),
+                )
         conn.commit()
     start_backup_worker()
 
@@ -497,15 +582,26 @@ BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 def backup_database() -> Path | None:
     """Crea una copia consistente diaria de SQLite y conserva 30 días."""
     try:
-        target = BACKUP_DIR / f"pedidos_{today_iso()}.db"
+        backup_date = today_iso()
+        target = BACKUP_DIR / f"pedidos_{backup_date}.db"
         if target.exists():
             return target
-        temp = BACKUP_DIR / f".pedidos_{today_iso()}.tmp"
+        temp = BACKUP_DIR / f".pedidos_{backup_date}_{os.getpid()}_{threading.get_ident()}_{secrets.token_hex(4)}.tmp"
         if temp.exists():
             temp.unlink()
-        with db() as source:
-            with sqlite3.connect(temp) as destination:
+        source = db()
+        try:
+            destination = sqlite3.connect(temp)
+            try:
                 source.backup(destination)
+            finally:
+                destination.close()
+        finally:
+            source.close()
+        # Another process may have finished today's backup while this one ran.
+        if target.exists():
+            temp.unlink(missing_ok=True)
+            return target
         os.replace(temp, target)
         backups = sorted(BACKUP_DIR.glob("pedidos_*.db"), key=lambda x: x.name, reverse=True)
         for old in backups[30:]:
@@ -536,7 +632,8 @@ def start_backup_worker() -> None:
         if _backup_thread_started:
             return
         _backup_thread_started = True
-        backup_database()
+        # The worker performs the initial backup. Calling backup_database here
+        # as well races the worker for the same temporary filename on startup.
         threading.Thread(target=_backup_worker, name="backup-diario", daemon=True).start()
 
 
@@ -1193,18 +1290,23 @@ class AppHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def redirect(self, location: str, cookie_header: str | None = None) -> None:
+    def redirect(self, location: str, cookie_header: str | list[str] | None = None) -> None:
         self.send_response(303)
         self.send_header("Location", location)
         if cookie_header:
-            self.send_header("Set-Cookie", cookie_header)
+            for value in cookie_header if isinstance(cookie_header, list) else [cookie_header]:
+                self.send_header("Set-Cookie", value)
         self.end_headers()
 
-    def require_admin(self) -> bool:
-        if not self.is_admin():
-            self.redirect("/admin")
-            return False
-        return True
+    def require_admin(self, permission: str = "dashboard") -> bool:
+        if self.is_admin():
+            return True
+        jar = self.parse_cookies()
+        token = jar.get("restaurant_session")
+        if token and employee_has_permission(token.value, permission):
+            return True
+        self.redirect("/admin")
+        return False
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -1218,9 +1320,12 @@ class AppHandler(BaseHTTPRequestHandler):
         elif path == "/admin":
             self.admin_login(query.get("error"))
         elif path == "/admin/logout":
-            self.redirect("/admin", "admin_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+            self.redirect("/admin", ["admin_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+                                      "restaurant_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"])
+        elif path == "/admin/personal":
+            if self.require_admin("staff"): self.restaurant_staff_admin(query)
         elif path == "/admin/personal-restaurante":
-            if self.require_admin(): self.restaurant_staff_admin(query)
+            if self.require_admin("staff"): self.restaurant_staff_admin(query)
         elif path == "/restaurante/login": self.restaurant_login_page(query)
         elif path == "/restaurante/logout": self.redirect("/restaurante/login", "restaurant_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
         elif path.startswith("/restaurante/"):
@@ -1232,28 +1337,28 @@ class AppHandler(BaseHTTPRequestHandler):
             elif path == "/restaurante/resumen" and self.restaurant_allowed(employee, "resumen"): self.restaurant_summary_page(employee)
             else: self.send_html(page("Sin permiso", '<main class="wrap narrow"><div class="card"><h1>Acceso no autorizado</h1><p>Tu cuenta no tiene permiso para este apartado.</p></div></main>'), 403)
         elif path in ("/admin/dashboard", "/admin/pedidos"):
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.admin_dashboard(query)
         elif path == "/admin/pedidos/configuracion":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.admin_order_settings(query)
         elif path == "/admin/pedidos/manual":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.admin_manual_order(query)
         elif path == "/admin/personas":
-            if self.require_admin():
+            if self.require_admin("personas"):
                 self.admin_personas(query)
         elif path == "/admin/personas/excel":
-            if self.require_admin():
+            if self.require_admin("personas"):
                 self.admin_personas_excel(query)
         elif path == "/admin/resumen":
-            if self.require_admin():
+            if self.require_admin("resumen_visual"):
                 self.admin_resumen(query)
         elif path == "/admin/export.csv":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.export_csv(query)
         elif path == "/admin/cupones":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.coupons(query)
         elif path.startswith("/empresa/") and path.endswith("/excel"):
             self.company_export_excel(path.split("/")[2], query)
@@ -1274,10 +1379,10 @@ class AppHandler(BaseHTTPRequestHandler):
         if path == "/admin/login":
             self.login()
         elif path == "/restaurante/login": self.restaurant_login()
-        elif path.startswith("/admin/personal-restaurante/"):
-            if self.require_admin(): self.restaurant_staff_action(path)
+        elif path.startswith(("/admin/personal-restaurante/", "/admin/personal/")):
+            if self.require_admin("staff"): self.restaurant_staff_action(path)
         elif path == "/admin/mesa":
-            if self.require_admin(): self.restaurant_table_action()
+            if self.require_admin("staff"): self.restaurant_table_action()
         elif path.startswith("/restaurante/"):
             employee = self.restaurant_employee()
             role = "mesero" if path in ("/restaurante/mesero", "/restaurante/mesa") else "caja" if path == "/restaurante/caja" else "cocina"
@@ -1287,31 +1392,31 @@ class AppHandler(BaseHTTPRequestHandler):
             elif path == "/restaurante/cocina": self.update_restaurant_order_status(employee)
             else: self.send_html("No encontrado", 404)
         elif path == "/admin/menu":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.save_menu()
         elif path == "/admin/empresa":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.create_company()
         elif path == "/admin/empresa/toggle":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.toggle_company()
         elif path == "/admin/pedido/eliminar":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.delete_order()
         elif path == "/admin/historico-excel":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.update_historical_excel()
         elif path == "/admin/pedidos/configuracion":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.save_order_settings()
         elif path == "/admin/pedidos/reabrir":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.reopen_orders()
         elif path == "/admin/pedidos/cerrar-manual":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.close_orders_manual()
         elif path == "/admin/pedidos/manual":
-            if self.require_admin():
+            if self.require_admin("dashboard"):
                 self.save_manual_order()
         elif path == "/empresa/talma/login":
             self.talma_employee_login()
@@ -1698,17 +1803,30 @@ class AppHandler(BaseHTTPRequestHandler):
         if self.is_admin():
             self.redirect("/admin/dashboard")
             return
+        employee = self.restaurant_employee()
+        if employee:
+            try:
+                permissions = set(json.loads(employee["permissions"]))
+            except (KeyError, TypeError, ValueError):
+                permissions = set()
+            destinations = [("dashboard", "/admin/dashboard"), ("personas", "/admin/personas"),
+                            ("resumen_visual", "/admin/resumen"), ("talma", "/admin/talma/"),
+                            ("policia", "/admin/policia/"), ("staff", "/admin/personal"),
+                            ("resumen", "/restaurante/resumen"), ("mesero", "/restaurante/mesa"), ("caja", "/restaurante/caja"),
+                            ("cocina", "/restaurante/cocina")]
+            self.redirect(next((href for key, href in destinations if key in permissions), "/admin?error=1"))
+            return
         notice = '<div class="notice error">Contraseña incorrecta.</div>' if error else ""
         body = f"""
 <main class="wrap narrow"><div class="card">
-<h1>Panel administrador</h1>
+<h1>Ingresar a Urpicha</h1>
 {notice}
 <form method="post" action="/admin/login">
-<label>Usuario</label><input type="text" name="usuario" value="{esc(str(CONFIG.get('admin_username', 'Jorge')))}" autocomplete="username" required autofocus>
+<label>Usuario</label><input type="text" name="usuario" autocomplete="username" required autofocus>
 <label>Contraseña</label><input type="password" name="password" autocomplete="current-password" required>
 <button type="submit">Ingresar</button>
 </form>
-<p class="muted">Acceso administrativo de Urpicha Restaurante.</p>
+<p class="muted">Usa tu cuenta de personal para entrar a los apartados que tienes autorizados.</p>
 </div></main>"""
         self.send_html(page("Administrador", body))
 
@@ -1722,26 +1840,46 @@ class AppHandler(BaseHTTPRequestHandler):
             value = session_value()
             secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
             self.redirect("/admin/dashboard", f"admin_session={value}; Path=/; Max-Age=28800; HttpOnly; SameSite=Lax{secure}")
-        else:
-            self.redirect("/admin?error=1")
+            return
+        with db() as conn:
+            employee = conn.execute("SELECT * FROM restaurant_employees WHERE lower(username)=? AND active=1", (supplied_user,)).fetchone()
+        if employee:
+            salt = bytes.fromhex(employee["password_salt"])
+            digest = hashlib.pbkdf2_hmac("sha256", supplied_password.encode(), salt, 180_000).hex()
+            if hmac.compare_digest(digest, employee["password_hash"]):
+                expires = str(int(time.time()) + 8 * 3600)
+                payload = f"{employee['id']}:{expires}"
+                signature = hmac.new(CONFIG["secret_key"].encode(), payload.encode(), hashlib.sha256).hexdigest()
+                secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+                permissions = set(json.loads(employee["permissions"]))
+                destinations = [("dashboard", "/admin/dashboard"), ("personas", "/admin/personas"),
+                                ("resumen_visual", "/admin/resumen"), ("talma", "/admin/talma/"),
+                                ("policia", "/admin/policia/"), ("staff", "/admin/personal"),
+                                ("resumen", "/restaurante/resumen"), ("mesero", "/restaurante/mesa"), ("caja", "/restaurante/caja"),
+                                ("cocina", "/restaurante/cocina")]
+                target = next((href for key, href in destinations if key in permissions), "/admin")
+                self.redirect(target, f"restaurant_session={payload}:{signature}; Path=/; Max-Age=28800; HttpOnly; SameSite=Lax{secure}")
+                return
+        self.redirect("/admin?error=1")
 
     def admin_section_page(self, title: str, body: str, active: str, extra_head: str = "") -> None:
         """Render the main administration sections inside the shared Urpicha sidebar."""
         links = [
             ("dashboard", "/admin/dashboard", "Dashboard"),
             ("personas", "/admin/personas", "Personas y consumo"),
-            ("resumen", "/admin/resumen", "Resumen visual"),
+            ("resumen_visual", "/admin/resumen", "Resumen visual"),
             ("talma", "/admin/talma/", "TALMA"),
             ("policia", "/admin/policia/", "POLICÍA"),
-            ("staff", "/admin/personal-restaurante", "Personal restaurante"),
+            ("staff", "/admin/personal", "Personal"),
             ("mesa", "/restaurante/mesa", "Mesa"),
             ("caja", "/restaurante/caja", "Caja"),
             ("cocina", "/restaurante/cocina", "Cocina"),
         ]
+        nav_items = links if self.is_admin() else [item for item in links if self._has_permission(item[0])]
         nav = "".join(
             f'<a class="{"active" if key == active else ""}" href="{href}"'
             f'{" aria-current=\"page\"" if key == active else ""}>{label}</a>'
-            for key, href, label in links
+            for key, href, label in nav_items
         )
         shell = f"""<div class="admin-shell">
 <aside class="admin-sidebar no-print">
@@ -1765,6 +1903,7 @@ class AppHandler(BaseHTTPRequestHandler):
 .admin-sidebar-footer{margin-top:auto;padding-top:13px;border-top:1px solid rgba(229,240,248,.16)}
 .admin-sidebar-footer a{display:flex;align-items:center;gap:11px;min-height:42px;padding:9px 12px;border-radius:8px;color:#d8e5ea;font-size:14px;font-weight:650;transition:background .16s,color .16s}
 .admin-sidebar-footer a:hover{background:#1d4052;color:#fff}
+.permissions-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 12px;margin:9px 0 12px}.permissions-grid label{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600}.permissions-grid input{width:auto;margin:0}
 @media(max-width:760px){.admin-shell{grid-template-columns:minmax(0,1fr);align-content:start}.admin-sidebar{position:static;height:auto;gap:12px;padding:12px 14px 10px}.admin-brand{min-height:40px;padding:0 7px 10px;font-size:15px}.admin-sidebar .admin-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}.admin-sidebar .admin-tabs a{min-height:40px;padding:8px 10px;font-size:13px}.admin-sidebar-footer{margin-top:0;padding-top:7px}.admin-sidebar-footer a{min-height:38px;padding:7px 10px;font-size:13px}}
 </style>"""
         self.send_html(page(title, shell, styles + extra_head))
@@ -1941,7 +2080,7 @@ class AppHandler(BaseHTTPRequestHandler):
 .hero-kicker{font-weight:800;letter-spacing:3px;font-size:14px;opacity:.9}.hero-number{font-size:72px;font-weight:900;line-height:1;margin:10px 0}.hero-date{font-size:20px;font-weight:700}
 .company-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:20px;margin-bottom:24px}.big-company-card{background:white;border:1px solid #dfe6eb;border-radius:22px;padding:26px;text-align:center;box-shadow:0 8px 24px rgba(20,47,62,.07)}.company-name{font-size:25px;font-weight:900}.company-total{font-size:64px;font-weight:900;margin:12px 0;color:#1d637a}.company-label{font-size:13px;font-weight:800;letter-spacing:1.5px;color:#667085}.talma-split{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0 12px}.talma-split>div{border:1px solid #dfe6eb;border-radius:16px;padding:10px 8px;background:#f3f7f9}.talma-split span{display:block;font-size:12px;font-weight:900;letter-spacing:1px;color:#667085}.talma-split strong{display:block;font-size:42px;line-height:1.05;margin-top:5px;color:#1d637a}
 </style>"""
-        self.admin_section_page("Resumen de almuerzos", body, "resumen", extra)
+        self.admin_section_page("Resumen de almuerzos", body, "resumen_visual", extra)
 
     def admin_order_settings(self, query: dict[str, str]) -> None:
         settings = get_order_settings()
@@ -2191,6 +2330,11 @@ class AppHandler(BaseHTTPRequestHandler):
             with db() as conn: return conn.execute("SELECT * FROM restaurant_employees WHERE id=? AND active=1", (uid,)).fetchone()
         except Exception: return None
 
+    def _has_permission(self, permission: str) -> bool:
+        jar = self.parse_cookies()
+        token = jar.get("restaurant_session")
+        return bool(token and employee_has_permission(token.value, permission))
+
     @staticmethod
     def restaurant_allowed(employee, permission: str) -> bool:
         try: return permission in json.loads(employee["permissions"])
@@ -2224,36 +2368,55 @@ class AppHandler(BaseHTTPRequestHandler):
             tables = conn.execute("SELECT * FROM restaurant_tables ORDER BY CAST(table_number AS INTEGER),table_number").fetchall()
         rows = "".join(self.restaurant_staff_row(x) for x in staff) or '<tr><td colspan="6">Aún no hay empleados.</td></tr>'
         trows = "".join(f'<tr><td>Mesa {esc(t["table_number"])}</td><td>{"Activa" if t["active"] else "Inactiva"}</td><td><form method="post" action="/admin/mesa"><input type="hidden" name="id" value="{t["id"]}"><button name="accion" value="estado" class="btn small secondary">Cambiar estado</button></form></td></tr>' for t in tables) or '<tr><td colspan="3">No hay mesas configuradas.</td></tr>'
-        body = f'''<main class="admin-dashboard"><div class="admin-titlebar"><div><h1>Personal del restaurante</h1><p class="muted">Cuentas internas y permisos de cada apartado.</p></div></div>
-<section class="card"><h2>Crear empleado</h2><form method="post" action="/admin/personal-restaurante/crear"><div class="grid grid2"><div><label>Nombre</label><input name="nombre" required maxlength="100"></div><div><label>Usuario</label><input name="usuario" required maxlength="50"></div><div><label>Contraseña inicial</label><input name="password" type="password" required minlength="8"></div><div><label>Puesto principal</label><select name="rol"><option value="mesero">Mesa</option><option value="caja">Caja</option><option value="cocina">Cocina</option></select></div></div><p>Permisos de acceso</p><label><input style="width:auto" type="checkbox" name="permiso" value="mesero"> Mesa</label> <label><input style="width:auto" type="checkbox" name="permiso" value="caja"> Caja</label> <label><input style="width:auto" type="checkbox" name="permiso" value="cocina"> Cocina</label> <label><input style="width:auto" type="checkbox" name="permiso" value="resumen"> Resumen</label><p><button>Crear cuenta</button></p></form></section>
+        body = f'''<main class="admin-dashboard"><div class="admin-titlebar"><div><h1>Personal</h1><p class="muted">Crea cuentas y elige a qué secciones puede entrar cada persona.</p></div></div>
+<section class="card"><h2>Añadir persona</h2><form method="post" action="/admin/personal/crear"><div class="grid grid2"><div><label>Nombre completo</label><input name="nombre" required maxlength="100"></div><div><label>Usuario de acceso (opcional)</label><input name="usuario" maxlength="50" placeholder="Se genera desde el nombre"></div><div><label>Contraseña inicial</label><input name="password" type="password" required minlength="8" autocomplete="new-password"></div><div><label>Sección inicial</label><select name="rol"><option value="mesero">Mesa</option><option value="caja">Caja</option><option value="cocina">Cocina</option></select></div></div><p><b>Permisos del sistema</b></p><div class="permissions-grid">{self.permission_checks()}</div><p><button>Crear cuenta</button></p></form></section>
 <section class="card"><h2>Empleados</h2><div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Usuario</th><th>Puesto</th><th>Permisos</th><th>Estado</th><th></th></tr></thead><tbody>{rows}</tbody></table></div></section>
 <section class="card"><h2>Mesas</h2><form method="post" action="/admin/mesa" class="actions"><input type="hidden" name="accion" value="crear"><input name="numero" required placeholder="Número o nombre de mesa"><button>Añadir mesa</button></form><div class="table-wrap"><table><thead><tr><th>Mesa</th><th>Estado</th><th></th></tr></thead><tbody>{trows}</tbody></table></div></section></main>'''
-        self.admin_section_page("Personal del restaurante", body, "staff")
+        self.admin_section_page("Personal", body, "staff")
+
+    @staticmethod
+    def permission_options():
+        return (("dashboard", "Dashboard"), ("personas", "Personas y consumo"),
+                ("resumen_visual", "Resumen visual"), ("resumen", "Resumen restaurante"),
+                ("talma", "TALMA"), ("policia", "POLICÍA"),
+                ("staff", "Personal"), ("mesero", "Mesa"), ("caja", "Caja"),
+                ("cocina", "Cocina"))
+
+    def permission_checks(self, selected=()):
+        selected = set(selected)
+        return " ".join(
+            f'<label><input type="checkbox" name="permiso" value="{key}" {"checked" if key in selected else ""}> {label}</label>'
+            for key, label in self.permission_options()
+        )
 
     def restaurant_staff_action(self, path):
         form = self.read_form()
         try:
             if path.endswith("/permisos"):
-                permissions = [p for p in form.get("permiso", "").split(",") if p in ("mesero", "caja", "cocina", "resumen")]
+                allowed = {key for key, _ in self.permission_options()}
+                permissions = [p for p in form.get("permiso", "").split(",") if p in allowed]
                 if not permissions: raise ValueError("Selecciona al menos un permiso.")
                 with db() as conn: conn.execute("UPDATE restaurant_employees SET permissions=? WHERE id=?", (json.dumps(permissions), form.get("id")))
             elif path.endswith("/crear"):
-                username = form.get("usuario", "").strip().lower(); password = form.get("password", ""); role = form.get("rol", "")
-                permissions = [p for p in form.get("permiso", "").split(",") if p in ("mesero", "caja", "cocina", "resumen")]
-                if role not in ("mesero", "caja", "cocina") or len(password) < 8 or not username or not permissions: raise ValueError("Completa los datos y al menos un permiso.")
+                name = form.get("nombre", "").strip()
+                username = form.get("usuario", "").strip().lower() or police_username(name)
+                password = form.get("password", ""); role = form.get("rol", "")
+                allowed = {key for key, _ in self.permission_options()}
+                permissions = [p for p in form.get("permiso", "").split(",") if p in allowed]
+                if role not in ("mesero", "caja", "cocina") or len(password) < 8 or not username or len(name) < 2 or not permissions: raise ValueError("Completa el nombre, contraseña y al menos un permiso.")
                 salt = os.urandom(16); digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 180_000)
-                with db() as conn: conn.execute("INSERT INTO restaurant_employees(username,display_name,password_hash,password_salt,role,permissions,created_at) VALUES(?,?,?,?,?,?,?)", (username,form.get("nombre","").strip(),digest.hex(),salt.hex(),role,json.dumps(permissions),now_iso()))
+                with db() as conn: conn.execute("INSERT INTO restaurant_employees(username,display_name,password_hash,password_salt,role,permissions,created_at) VALUES(?,?,?,?,?,?,?)", (username,name,digest.hex(),salt.hex(),role,json.dumps(permissions),now_iso()))
             else:
                 with db() as conn: conn.execute("UPDATE restaurant_employees SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE id=?", (form.get("id"),))
-            self.redirect("/admin/personal-restaurante")
+            self.redirect("/admin/personal")
         except (sqlite3.IntegrityError, ValueError) as error:
-            body = f'<main class="wrap"><div class="card"><h1>No se pudo guardar</h1><p>{esc(str(error) or "El usuario ya existe.")}</p><a href="/admin/personal-restaurante">Volver</a></div></main>'; self.send_html(page("Error", body), 400)
+            body = f'<main class="wrap"><div class="card"><h1>No se pudo guardar</h1><p>{esc(str(error) or "El usuario ya existe.")}</p><a href="/admin/personal">Volver</a></div></main>'; self.send_html(page("Error", body), 400)
 
     def restaurant_staff_row(self, employee):
         permissions = set(json.loads(employee["permissions"]))
-        checks = " ".join(f'<label><input style="width:auto" type="checkbox" name="permiso" value="{key}" {"checked" if key in permissions else ""}>{label}</label>' for key,label in (("mesero","Mesa"),("caja","Caja"),("cocina","Cocina"),("resumen","Resumen")))
+        checks = self.permission_checks(permissions)
         role_label = "Mesa" if employee["role"] == "mesero" else employee["role"].title()
-        return f'<tr><td>{esc(employee["display_name"])}</td><td>{esc(employee["username"])}</td><td>{role_label}</td><td><form method="post" action="/admin/personal-restaurante/permisos"><input type="hidden" name="id" value="{employee["id"]}">{checks}<button class="btn small secondary">Guardar permisos</button></form></td><td>{"Activo" if employee["active"] else "Inactivo"}</td><td><form method="post" action="/admin/personal-restaurante/estado"><input type="hidden" name="id" value="{employee["id"]}"><button class="btn small secondary">{"Desactivar" if employee["active"] else "Activar"}</button></form></td></tr>'
+        return f'<tr><td>{esc(employee["display_name"])}</td><td>{esc(employee["username"])}</td><td>{role_label}</td><td><form method="post" action="/admin/personal/permisos"><input type="hidden" name="id" value="{employee["id"]}"><div class="permissions-grid">{checks}</div><button class="btn small secondary">Guardar permisos</button></form></td><td>{"Activo" if employee["active"] else "Inactivo"}</td><td><form method="post" action="/admin/personal/estado"><input type="hidden" name="id" value="{employee["id"]}"><button class="btn small secondary">{"Desactivar" if employee["active"] else "Activar"}</button></form></td></tr>'
 
     def restaurant_table_action(self):
         form = self.read_form()
@@ -2262,7 +2425,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 number = form.get("numero", "").strip()
                 if number: conn.execute("INSERT OR IGNORE INTO restaurant_tables(table_number) VALUES(?)", (number,))
             else: conn.execute("UPDATE restaurant_tables SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE id=?", (form.get("id"),))
-        self.redirect("/admin/personal-restaurante")
+        self.redirect("/admin/personal")
 
     def restaurant_shell(self, title, body, employee, permission, extra_head=""):
         section_links = (("mesero", "/restaurante/mesa", "Mesa"), ("caja", "/restaurante/caja", "Caja"), ("cocina", "/restaurante/cocina", "Cocina"), ("resumen", "/restaurante/resumen", "Resumen"))
@@ -2270,7 +2433,7 @@ class AppHandler(BaseHTTPRequestHandler):
         admin_links = (
             ("/admin/dashboard", "Dashboard"), ("/admin/personas", "Personas y consumo"),
             ("/admin/resumen", "Resumen visual"), ("/admin/talma/", "TALMA"),
-            ("/admin/policia/", "POLICÍA"), ("/admin/personal-restaurante", "Personal restaurante"),
+            ("/admin/policia/", "POLICÍA"), ("/admin/personal", "Personal"),
         )
         all_links = [(href, label) for _, href, label in section_links] if not is_admin else list(admin_links) + [(href, label) for _, href, label in section_links]
         links = "".join(f'<a href="{href}">{label}</a>' for href, label in all_links if is_admin or self.restaurant_allowed(employee, next((key for key, section_href, _ in section_links if section_href == href), "")))
@@ -2522,21 +2685,29 @@ list.addEventListener('click',event=>{{if(!event.target.classList.contains('remo
         else:
             notice = ""
 
+        dashboard_links = [
+            ("dashboard", "/admin/dashboard", "Dashboard"),
+            ("personas", "/admin/personas", "Personas y consumo"),
+            ("resumen_visual", "/admin/resumen", "Resumen visual"),
+            ("talma", "/admin/talma/", "TALMA"),
+            ("policia", "/admin/policia/", "POLICÍA"),
+            ("staff", "/admin/personal", "Personal"),
+            ("mesero", "/restaurante/mesa", "Mesa"),
+            ("caja", "/restaurante/caja", "Caja"),
+            ("cocina", "/restaurante/cocina", "Cocina"),
+        ]
+        if not self.is_admin():
+            dashboard_links = [item for item in dashboard_links if self._has_permission(item[0])]
+        dashboard_nav = "".join(
+            f'<a class="{"active" if key == "dashboard" else ""}" href="{href}">{label}</a>'
+            for key, href, label in dashboard_links
+        )
+
         body = f"""
 <div class="admin-shell">
 <aside class="admin-sidebar no-print">
   <a class="admin-brand" href="/admin/dashboard" aria-label="Urpicha, ir al dashboard"><span class="admin-brand-mark">U</span><span class="admin-brand-copy">URPICHA<small>ADMINISTRACIÓN</small></span></a>
-  <nav class="admin-tabs" aria-label="Navegación de administración">
-    <a class="active" href="/admin/dashboard" aria-current="page">Dashboard</a>
-    <a href="/admin/personas">Personas y consumo</a>
-    <a href="/admin/resumen">Resumen visual</a>
-    <a href="/admin/talma/">TALMA</a>
-    <a href="/admin/policia/">POLICÍA</a>
-    <a href="/admin/personal-restaurante">Personal restaurante</a>
-    <a href="/restaurante/mesa">Mesa</a>
-    <a href="/restaurante/caja">Caja</a>
-    <a href="/restaurante/cocina">Cocina</a>
-  </nav>
+  <nav class="admin-tabs" aria-label="Navegación de administración">{dashboard_nav}</nav>
   <div class="admin-sidebar-footer"><a href="/admin/logout"><span aria-hidden="true">↪</span><span>Cerrar sesión</span></a></div>
 </aside>
 <div class="admin-main">
