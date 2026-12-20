@@ -202,6 +202,73 @@ def valid_police_session(value: str | None) -> bool:
         return False
 
 
+def police_person_for_credentials(identity: str, password: str):
+    """Find an active police account by first surname or full name and verify its password."""
+    normalized = normalize_key(identity)
+    if not normalized:
+        return None
+    with db() as conn:
+        people = conn.execute("SELECT * FROM police_people WHERE active=1 ORDER BY id").fetchall()
+    candidates = []
+    for person in people:
+        identifiers = {
+            normalize_key(person["username"]),
+            normalize_key(person["surnames"]),
+            normalize_key(person["full_name"]),
+            normalize_key(f'{person["given_names"]} {person["surnames"]}'),
+        }
+        if normalized not in identifiers:
+            continue
+        candidates.append(person)
+    if len(candidates) > 1:
+        full_name_matches = [
+            person for person in candidates
+            if normalized in {
+                normalize_key(person["full_name"]),
+                normalize_key(f'{person["given_names"]} {person["surnames"]}'),
+            }
+        ]
+        if not full_name_matches:
+            return None
+        candidates = full_name_matches
+    for person in candidates:
+        try:
+            digest = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), bytes.fromhex(person["password_salt"]), 180_000
+            ).hex()
+        except (ValueError, TypeError):
+            continue
+        if hmac.compare_digest(digest, person["password_hash"]):
+            return person
+    return None
+
+
+def police_orders_session_value(person_id: int) -> str:
+    expires = str(int(time.time()) + 12 * 3600)
+    payload = f"police_orders:{person_id}:{expires}"
+    signature = hmac.new(CONFIG["secret_key"].encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{person_id}:{expires}:{signature}"
+
+
+def police_orders_person_from_session(value: str | None):
+    if not value:
+        return None
+    try:
+        person_id, expires, signature = value.split(":")
+        if int(expires) < time.time():
+            return None
+        payload = f"police_orders:{person_id}:{expires}"
+        expected = hmac.new(CONFIG["secret_key"].encode(), payload.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(signature, expected):
+            return None
+        with db() as conn:
+            return conn.execute(
+                "SELECT * FROM police_people WHERE id=? AND active=1", (person_id,)
+            ).fetchone()
+    except (ValueError, TypeError):
+        return None
+
+
 def preserve_legacy_manual_users_table(conn: sqlite3.Connection) -> None:
     """Keep pre-DNI manual-user rows instead of dropping the legacy table."""
     exists = conn.execute(
@@ -1018,6 +1085,38 @@ def talma_employee_login_page(token: str, error: str = "") -> str:
 </style>"""
     return page("Acceso TALMA", body, extra)
 
+
+def police_orders_login_page(token: str, error: str = "") -> str:
+    notice = f'<div class="notice error">{esc(error)}</div>' if error else ""
+    body = f"""
+<main class="talma-login-shell">
+<div class="talma-login-card">
+<div class="talma-brand">POLICÍA</div>
+<div class="talma-line"></div>
+<h1>Acceso a pedidos</h1>
+<p class="talma-subtitle">Ingresa con tu nombre completo o primer apellido y tu contraseña.</p>
+{notice}
+<form method="post" action="/empresa/policia/login">
+<input type="hidden" name="token" value="{esc(token)}">
+<label>Nombre y apellidos</label>
+<input type="text" name="usuario" autocomplete="username" required autofocus placeholder="Nombre completo o primer apellido">
+<label>Contraseña</label>
+<input type="password" name="password" autocomplete="current-password" required placeholder="Contraseña">
+<p class="talma-help">Al ingresar, tus pedidos quedarán registrados automáticamente con tu nombre y apellidos.</p>
+<button type="submit">Ingresar</button>
+</form>
+</div>
+</main>"""
+    extra = """<style>
+.talma-login-shell{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:30px;background:linear-gradient(145deg,#eef3f6 0%,#e2edf2 100%)}
+.talma-login-card{width:min(440px,100%);background:#fff;border:1px solid #d3e0e7;border-radius:18px;padding:34px;box-shadow:0 18px 50px rgba(20,55,72,.12)}
+.talma-brand{font-size:24px;font-weight:900;letter-spacing:2px;color:#1d637a}.talma-line{height:4px;width:62px;background:#2b7183;border-radius:6px;margin:10px 0 24px}
+.talma-login-card h1{font-size:25px;margin-bottom:8px;color:#182b39}.talma-subtitle{color:#667085;margin-top:0;margin-bottom:22px}
+.talma-login-card input{box-sizing:border-box;width:100%;margin-bottom:6px}.talma-login-card button{width:100%;margin-top:12px;background:#1d637a}.talma-login-card button:hover{background:#174e60}
+.talma-help{font-size:12px;color:#7b8794;margin-top:10px;line-height:1.45}
+</style>"""
+    return page("Acceso Policía a pedidos", body, extra)
+
 def normalize_report_header(value: object) -> str:
     text = unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode("ascii")
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
@@ -1366,6 +1465,17 @@ class AppHandler(BaseHTTPRequestHandler):
             self.send_html(talma_employee_login_page(query.get("token", ""), query.get("error", "")))
         elif path == "/empresa/talma/logout":
             self.redirect(f"/empresa/talma/login?{urlencode({'token':query.get('token','')})}", "talma_employee_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+        elif path == "/empresa/policia/login":
+            token = query.get("token", "").strip()
+            company = get_company("policia", token) if token else None
+            police_cookie = self.parse_cookies().get("police_orders_session")
+            person = police_orders_person_from_session(police_cookie.value if police_cookie else None)
+            if company and person and not query.get("error"):
+                self.redirect(f"/empresa/policia?{urlencode({'token':token})}")
+            else:
+                self.send_html(police_orders_login_page(token, query.get("error", "")))
+        elif path == "/empresa/policia/logout":
+            self.redirect(f"/empresa/policia/login?{urlencode({'token':query.get('token','')})}", "police_orders_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
         elif path.startswith("/empresa/") and path.endswith("/pdf"):
             self.company_export_pdf(path.split("/")[2], query)
         elif path.startswith("/empresa/"):
@@ -1420,6 +1530,8 @@ class AppHandler(BaseHTTPRequestHandler):
                 self.save_manual_order()
         elif path == "/empresa/talma/login":
             self.talma_employee_login()
+        elif path == "/empresa/policia/login":
+            self.police_orders_login()
         elif path.startswith("/pedido/"):
             self.submit_order(path.split("/", 2)[2])
         else:
@@ -1462,6 +1574,22 @@ class AppHandler(BaseHTTPRequestHandler):
         location = f"/empresa/talma?{urlencode({'token':token,'ok_login':'1'})}"
         self.redirect(location, f"talma_employee_session={value}; Path=/; Max-Age=43200; HttpOnly; SameSite=Lax{secure}")
 
+    def police_orders_login(self) -> None:
+        form = self.read_form()
+        token = form.get("token", "").strip()
+        company = get_company("policia", token) if token else None
+        person = police_person_for_credentials(form.get("usuario", ""), form.get("password", ""))
+        if not company:
+            self.send_html(page("Enlace inválido", '<main class="wrap narrow"><div class="card"><h1>Enlace inválido</h1><p>Solicita un enlace vigente de pedidos de la Policía.</p></div></main>'), 403)
+            return
+        if not person:
+            self.redirect(f"/empresa/policia/login?{urlencode({'token':token,'error':'Nombre o contraseña incorrectos, o cuenta inactiva.'})}")
+            return
+        value = police_orders_session_value(int(person["id"]))
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+        location = f"/empresa/policia?{urlencode({'token':token,'ok_login':'1'})}"
+        self.redirect(location, f"police_orders_session={value}; Path=/; Max-Age=43200; HttpOnly; SameSite=Lax{secure}")
+
     def display_area(self, company_slug: str, area: str) -> str:
         value = str(area or "").strip()
         if company_slug.lower() == "talma" and value.upper() == "PAXHANDLING":
@@ -1470,17 +1598,25 @@ class AppHandler(BaseHTTPRequestHandler):
 
     def employee_form(self, slug: str, query: dict[str, str]) -> None:
         token = query.get("token", "").strip()
-        company = get_company(slug, token) if token else get_company(slug)
+        is_police = slug.lower() == "policia"
+        company = get_company(slug, token) if token else (None if is_police else get_company(slug))
         if not company:
             self.send_html(page("Enlace inválido", '<main class="wrap narrow"><div class="card"><h1>Enlace inválido</h1><p>Solicite a su empresa un enlace actualizado.</p></div></main>'), 403)
             return
         token = company["token"]
         is_talma = slug.lower() == "talma"
         talma_employee = None
+        police_employee = None
         if is_talma:
             talma_employee = valid_talma_employee_session(self.parse_cookies().get("talma_employee_session").value if self.parse_cookies().get("talma_employee_session") else None)
             if not talma_employee:
                 self.redirect(f"/empresa/talma/login?{urlencode({'token':token})}")
+                return
+        if is_police:
+            police_cookie = self.parse_cookies().get("police_orders_session")
+            police_employee = police_orders_person_from_session(police_cookie.value if police_cookie else None)
+            if not police_employee:
+                self.redirect(f"/empresa/policia/login?{urlencode({'token':token})}")
                 return
         requested_date = query.get("fecha", today_iso())
         try:
@@ -1550,6 +1686,15 @@ class AppHandler(BaseHTTPRequestHandler):
             submit = '<button type="submit">Enviar mi pedido</button>'
 
         observation_html = "" if closed_for_date else '<label>Observación (opcional)</label><textarea name="observaciones" maxlength="300" placeholder="Ejemplo: sin cebolla, poco arroz..."></textarea>'
+        employee_identity_html = (
+            f'<div class="notice ok talma-welcome">Acceso correcto. Hola, <b>{esc(talma_employee["nombre"])}</b>.<br><span>Área: {esc(self.display_area("talma", talma_employee["area"]))}</span></div>'
+            if is_talma else
+            f'<div class="notice ok talma-welcome">Sesión iniciada como <b>{esc(police_employee["given_names"])} {esc(police_employee["surnames"])}</b>. Tu pedido se guardará con este nombre.</div>'
+            if is_police else ""
+        )
+        manual_identity_html = "" if (is_talma or is_police) else '<div class="grid grid2">\n<div>\n<label>Nombre y apellido</label>\n<input name="nombre" required maxlength="100" placeholder="Ejemplo: Juan Pérez">\n</div>\n<div>\n<label>Área o sede</label>\n<input name="area" required maxlength="80" placeholder="Ejemplo: RAMPA">\n</div>\n</div>'
+        phone_html = "" if is_talma else '<label>Teléfono *</label><input type="tel" name="telefono" required maxlength="30" autocomplete="tel" inputmode="tel" placeholder="Ejemplo: 987 654 321">'
+        police_logout_html = f'<a class="btn secondary" href="/empresa/policia/logout?token={esc(token)}">Cerrar sesión</a>' if is_police else ""
         talma_monthly_html = ""
         if talma_monthly_summary is not None:
             monthly_count, pu, monthly_total = talma_monthly_summary
@@ -1639,13 +1784,12 @@ class AppHandler(BaseHTTPRequestHandler):
 <form method="post" action="/pedido/{esc(slug)}">
 <input type="hidden" name="token" value="{esc(token)}">
 <input type="hidden" name="fecha" value="{esc(requested_date)}">
-{f'<div class="notice ok talma-welcome">Acceso correcto. Hola de nuevo, <b>{esc(talma_employee["nombre"])}</b>.<br><span>Área: {esc(self.display_area("talma", talma_employee["area"]))}</span></div>' if is_talma else ''}
-{'' if is_talma else '<div class="grid grid2">\n<div>\n<label>Nombre y apellido</label>\n<input name="nombre" required maxlength="100" placeholder="Ejemplo: Juan Pérez">\n</div>\n<div>\n<label>Área o sede</label>\n<input name="area" required maxlength="80" placeholder="Ejemplo: RAMPA">\n</div>\n</div>'}
-{'' if is_talma else '<label>Teléfono *</label><input type="tel" name="telefono" required maxlength="30" autocomplete="tel" inputmode="tel" placeholder="Ejemplo: 987 654 321">'}
+{employee_identity_html}{manual_identity_html}{phone_html}
 {menu_html}
 {observation_html}
 {submit}
 </form>
+{police_logout_html}
 </div>
 {talma_monthly_html}
 {public_orders_html}
@@ -1670,7 +1814,9 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         order_date = form.get("fecha", today_iso()).strip()
         is_talma = slug.lower() == "talma"
+        is_police = slug.lower() == "policia"
         talma_employee = None
+        police_employee = None
         if is_talma:
             cookie = self.parse_cookies().get("talma_employee_session")
             talma_employee = valid_talma_employee_session(cookie.value if cookie else None)
@@ -1682,6 +1828,18 @@ class AppHandler(BaseHTTPRequestHandler):
             dni = talma_employee["dni"]
             login_code = talma_employee["dni"]
             login_email = talma_employee["email"]
+        elif is_police:
+            cookie = self.parse_cookies().get("police_orders_session")
+            police_employee = police_orders_person_from_session(cookie.value if cookie else None)
+            if not police_employee:
+                self.redirect(f"/empresa/policia/login?{urlencode({'token':token})}")
+                return
+            name = f'{police_employee["given_names"]} {police_employee["surnames"]}'.strip()
+            dni = ""
+            area = company["name"]
+            login_code = police_employee["username"]
+            login_email = ""
+            phone = re.sub(r"[^0-9+() .-]", "", form.get("telefono", "").strip())[:30]
         else:
             name = form.get("nombre", "").strip()
             dni = ""
@@ -1719,14 +1877,18 @@ class AppHandler(BaseHTTPRequestHandler):
             return
         try:
             with db() as conn:
-                employee_key = f"talma:{dni}" if is_talma else normalize_key(name)
+                employee_key = (f"talma:{dni}" if is_talma else
+                                f"policia:{police_employee['id']}" if is_police else normalize_key(name))
                 conn.execute(
                     """INSERT INTO orders(company_id, order_date, employee_name, employee_key, dni, phone, area, entry_item, main_item, notes, delivery_type, created_at, login_code, login_email)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (company["id"], order_date, name, employee_key, dni, phone, area, entry, main, notes, delivery, now_iso(), login_code, login_email),
                 )
         except sqlite3.IntegrityError:
-            params = urlencode({"token": token, "fecha": order_date, "error": "Ya existe un pedido para ese usuario en la fecha seleccionada." if is_talma else "Ya existe un pedido con ese nombre en la fecha seleccionada."})
+            duplicate_message = ("Ya existe un pedido para esa cuenta en la fecha seleccionada." if is_police
+                                 else "Ya existe un pedido para ese usuario en la fecha seleccionada." if is_talma
+                                 else "Ya existe un pedido con ese nombre en la fecha seleccionada.")
+            params = urlencode({"token": token, "fecha": order_date, "error": duplicate_message})
             self.redirect(f"/empresa/{quote(slug)}?{params}")
             return
         self.redirect(f"/empresa/{quote(slug)}?{urlencode({'token':token,'fecha':order_date,'ok':'1'})}")
