@@ -944,6 +944,9 @@ def get_public_menu(menu_date: str):
 RESTAURANT_PRICE_KEYS = (
     "menu", "entry_only", "second_only", "takeaway_menu", "takeaway_entry", "takeaway_second",
 )
+MENU_SALE_MARKER = "__MENU_DEL_DIA__"
+MENU_ENTRY_DETAIL_PREFIX = "__MENU_ENTRADA__:"
+MENU_SECOND_DETAIL_PREFIX = "__MENU_SEGUNDO__:"
 
 
 def get_restaurant_prices(menu: dict | None = None) -> dict[str, float]:
@@ -2795,8 +2798,9 @@ class AppHandler(BaseHTTPRequestHandler):
                     return
                 if entry and second:
                     kind, price = "Menú", prices["menu"]
-                    items.append(("entrada", entry["name"], quantity, price))
-                    items.append(("fondo", second["name"], quantity, 0.0))
+                    items.append(("extra", MENU_SALE_MARKER, quantity, price))
+                    items.append(("entrada", MENU_ENTRY_DETAIL_PREFIX + entry["name"], quantity, 0.0))
+                    items.append(("fondo", MENU_SECOND_DETAIL_PREFIX + second["name"], quantity, 0.0))
                 elif entry:
                     kind, price = "Solo entrada", prices["entry_only"]
                     items.append(("entrada", entry["name"], quantity, price))
@@ -2951,9 +2955,16 @@ class AppHandler(BaseHTTPRequestHandler):
         grouped={}
         for r in orders:
             order=grouped.setdefault(r["id"],{"mesa":r["table_number"],"takeaway":bool(r["takeaway"]),"entrada":[],"fondo":[],"adicionales":[]})
-            key=r["category"] if r["category"] in ("entrada","fondo") else "adicionales"
-            if not r["item_name"].startswith("Recargo para llevar"):
-                order[key].append(f'{r["quantity"]} × {esc(r["item_name"])}')
+            item_name = r["item_name"]
+            if item_name == MENU_SALE_MARKER or item_name.startswith("Recargo para llevar"):
+                continue
+            if item_name.startswith(MENU_ENTRY_DETAIL_PREFIX):
+                key, item_name = "entrada", item_name[len(MENU_ENTRY_DETAIL_PREFIX):]
+            elif item_name.startswith(MENU_SECOND_DETAIL_PREFIX):
+                key, item_name = "fondo", item_name[len(MENU_SECOND_DETAIL_PREFIX):]
+            else:
+                key = r["category"] if r["category"] in ("entrada","fondo") else "adicionales"
+            order[key].append(f'{r["quantity"]} × {esc(item_name)}')
         tickets="".join(f'<article class="kitchen-ticket"><h2>Mesa {esc(o["mesa"])} {"<span class=\"takeaway-badge\">PARA LLEVAR</span>" if o["takeaway"] else ""}</h2><div>Entradas: {", ".join(o["entrada"]) or "—"}</div><div>Segundos: {", ".join(o["fondo"]) or "—"}</div>{"<div>Extras y bebidas: "+", ".join(o["adicionales"])+"</div>" if o["adicionales"] else ""}<form method="post" action="/restaurante/cocina"><input type="hidden" name="id" value="{oid}"><button>Marcar listo</button></form></article>' for oid,o in grouped.items()) or '<div class="card">No hay comandas pendientes.</div>'
         body=f'<main class="staff-content"><h1>Cocina</h1><p class="muted">Comandas pendientes · se actualiza automáticamente.</p>{tickets}</main>'
         self.restaurant_shell("Cocina",body,employee,"cocina", '<meta http-equiv="refresh" content="8">')
@@ -2965,11 +2976,10 @@ class AppHandler(BaseHTTPRequestHandler):
                 "SELECT status,COUNT(*) AS qty FROM restaurant_orders WHERE order_date=? GROUP BY status",
                 (today,),
             ).fetchall()
-            items = conn.execute(
-                """SELECT i.category,i.item_name,SUM(i.quantity) AS qty,
-                          SUM(i.quantity*i.unit_price) AS total
+            item_records = conn.execute(
+                """SELECT i.order_id,i.category,i.item_name,i.quantity,i.unit_price
                    FROM restaurant_order_items i JOIN restaurant_orders o ON o.id=i.order_id
-                   WHERE o.order_date=? GROUP BY i.category,i.item_name ORDER BY i.category,i.item_name""",
+                   WHERE o.order_date=? ORDER BY o.id,i.id""",
                 (today,),
             ).fetchall()
             total_orders = conn.execute("SELECT COUNT(*) FROM restaurant_orders WHERE order_date=?", (today,)).fetchone()[0]
@@ -2979,13 +2989,46 @@ class AppHandler(BaseHTTPRequestHandler):
                    WHERE o.order_date=?""", (today,),
             ).fetchone()[0]
         status_counts = {row["status"]: int(row["qty"]) for row in status}
+        grouped_orders = {}
+        for item in item_records:
+            grouped_orders.setdefault(item["order_id"], []).append(item)
+        sales_by_item = {}
+
+        def add_summary_item(category, name, quantity, total):
+            key = (category, name)
+            current = sales_by_item.setdefault(key, {"category": category, "item_name": name, "qty": 0, "total": 0.0})
+            current["qty"] += int(quantity)
+            current["total"] += float(total or 0)
+
+        for order_items in grouped_orders.values():
+            menu_markers = [item for item in order_items if item["item_name"] == MENU_SALE_MARKER]
+            entry_items = [item for item in order_items if item["category"] == "entrada" and not item["item_name"].startswith(MENU_ENTRY_DETAIL_PREFIX)]
+            second_items = [item for item in order_items if item["category"] == "fondo" and not item["item_name"].startswith(MENU_SECOND_DETAIL_PREFIX)]
+            is_legacy_menu = (
+                not menu_markers and entry_items and second_items
+                and all(float(item["unit_price"] or 0) == 0 for item in second_items)
+                and sum(int(item["quantity"]) for item in entry_items) == sum(int(item["quantity"]) for item in second_items)
+                and sum(int(item["quantity"]) * float(item["unit_price"] or 0) for item in entry_items) > 0
+            )
+            if menu_markers:
+                add_summary_item("menu", "Menú del día", sum(int(item["quantity"]) for item in menu_markers),
+                                 sum(int(item["quantity"]) * float(item["unit_price"] or 0) for item in menu_markers))
+            elif is_legacy_menu:
+                add_summary_item("menu", "Menú del día", sum(int(item["quantity"]) for item in entry_items),
+                                 sum(int(item["quantity"]) * float(item["unit_price"] or 0) for item in entry_items))
+            for item in order_items:
+                if item["item_name"] == MENU_SALE_MARKER or item["item_name"].startswith((MENU_ENTRY_DETAIL_PREFIX, MENU_SECOND_DETAIL_PREFIX)):
+                    continue
+                if is_legacy_menu and item in entry_items + second_items:
+                    continue
+                add_summary_item(item["category"], item["item_name"], item["quantity"], int(item["quantity"]) * float(item["unit_price"] or 0))
         item_rows = "".join(
-            f'<tr><td>{"Entrada" if row["category"] == "entrada" else "Bebida" if row["category"] == "bebida" else "Extra" if row["category"] == "extra" else "Segundo"}</td><td>{esc(row["item_name"])}</td><td>{int(row["qty"])}</td><td>S/ {float(row["total"] or 0):.2f}</td></tr>'
-            for row in items
-        ) or '<tr><td colspan="4">Aún no hay comandas.</td></tr>'
+            f'<tr><td>{"Menú" if row["category"] == "menu" else "Entrada" if row["category"] == "entrada" else "Bebida" if row["category"] == "bebida" else "Extra" if row["category"] == "extra" else "Segundo"}</td><td>{esc(row["item_name"])}</td><td>S/ {float(row["total"] or 0) / int(row["qty"]):.2f}</td><td>{int(row["qty"])}</td><td>S/ {float(row["total"] or 0):.2f}</td></tr>'
+            for row in sorted(sales_by_item.values(), key=lambda row: (row["category"], row["item_name"].casefold()))
+        ) or '<tr><td colspan="5">Aún no hay comandas.</td></tr>'
         body = f'''<main class="staff-content"><h1>Resumen del día</h1><p class="muted">{esc(fecha_con_dia(today))}</p>
 <div class="grid grid3"><div class="stat">Comandas<b>{total_orders}</b></div><div class="stat">Pendientes<b>{status_counts.get("abierta", 0)}</b></div><div class="stat">Total registrado<b>S/ {float(sales or 0):.2f}</b></div></div>
-<section class="card"><h2>Platos vendidos</h2><div class="table-wrap"><table><thead><tr><th>Tipo</th><th>Plato</th><th>Cantidad</th><th>Total</th></tr></thead><tbody>{item_rows}</tbody></table></div></section></main>'''
+<section class="card"><h2>Ventas por tipo</h2><div class="table-wrap"><table><thead><tr><th>Tipo</th><th>Detalle</th><th>Precio c/u</th><th>Cantidad</th><th>Total</th></tr></thead><tbody>{item_rows}</tbody></table></div></section></main>'''
         self.restaurant_shell("Resumen", body, employee, "resumen")
 
     def update_restaurant_order_status(self, employee):
