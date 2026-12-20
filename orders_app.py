@@ -1892,14 +1892,14 @@ class AppHandler(BaseHTTPRequestHandler):
         styles = """<style>
 .topbar{display:none}
 .admin-shell{min-height:calc(100vh - 32px);display:grid;grid-template-columns:256px minmax(0,1fr);background:transparent;color:#18212c}
-.admin-sidebar{position:sticky;top:0;align-self:start;display:flex;flex-direction:column;gap:28px;height:100vh;padding:24px 16px 18px;background:#142f3e;color:#f5f9fc}
-.admin-brand{display:flex;align-items:center;gap:11px;min-height:54px;padding:0 8px 16px;border-bottom:1px solid rgba(229,240,248,.16);color:#fff;font-size:16px;font-weight:850;letter-spacing:.055em}
+.admin-sidebar{position:sticky;top:0;align-self:start;box-sizing:border-box;display:flex;flex-direction:column;gap:24px;height:100vh;overflow-y:auto;padding:24px 16px 18px;background:#142f3e;color:#f5f9fc;box-shadow:8px 0 24px rgba(15,39,52,.08)}
+.admin-brand{display:flex;align-items:center;gap:11px;min-height:54px;padding:0 8px 16px;border-bottom:1px solid rgba(229,240,248,.16);color:#fff;text-decoration:none;font-size:16px;font-weight:850;letter-spacing:.055em}
 .admin-brand-mark{display:grid;place-items:center;width:36px;height:36px;flex:0 0 36px;border-radius:11px;background:#1d637a;color:#fff;font-size:18px;font-weight:900;box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
 .admin-brand-copy{display:block}.admin-brand-copy small{display:block;margin-top:3px;color:#a9c0ca;font-size:9px;letter-spacing:.14em;font-weight:700}
 .admin-main{min-width:0}
 .admin-sidebar .admin-tabs{display:flex;flex-direction:column;gap:5px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none}
-.admin-sidebar .admin-tabs a{display:flex;align-items:center;min-height:42px;padding:10px 12px;border-radius:8px;color:#e5eef4;font-size:14px;font-weight:600;transition:background .16s,color .16s}
-.admin-sidebar .admin-tabs a:hover{background:#1d4052;color:#fff}.admin-sidebar .admin-tabs a.active{background:#2b5267;color:#fff;box-shadow:none}
+.admin-sidebar .admin-tabs a{display:flex;align-items:center;min-height:42px;padding:10px 12px;border-radius:9px;color:#e5eef4;text-decoration:none;font-size:14px;font-weight:650;transition:background .16s,color .16s}
+.admin-sidebar .admin-tabs a:hover{background:#1d4052;color:#fff}.admin-sidebar .admin-tabs a.active{background:#2b5267;color:#fff;box-shadow:inset 3px 0 #66c1cc}
 .admin-sidebar-footer{margin-top:auto;padding-top:13px;border-top:1px solid rgba(229,240,248,.16)}
 .admin-sidebar-footer a{display:flex;align-items:center;gap:11px;min-height:42px;padding:9px 12px;border-radius:8px;color:#d8e5ea;font-size:14px;font-weight:650;transition:background .16s,color .16s}
 .admin-sidebar-footer a:hover{background:#1d4052;color:#fff}
@@ -2428,20 +2428,45 @@ class AppHandler(BaseHTTPRequestHandler):
         self.redirect("/admin/personal")
 
     def restaurant_shell(self, title, body, employee, permission, extra_head=""):
-        section_links = (("mesero", "/restaurante/mesa", "Mesa"), ("caja", "/restaurante/caja", "Caja"), ("cocina", "/restaurante/cocina", "Cocina"), ("resumen", "/restaurante/resumen", "Resumen"))
         is_admin = isinstance(employee, dict) and employee.get("is_admin")
-        admin_links = (
-            ("/admin/dashboard", "Dashboard"), ("/admin/personas", "Personas y consumo"),
-            ("/admin/resumen", "Resumen visual"), ("/admin/talma/", "TALMA"),
-            ("/admin/policia/", "POLICÍA"), ("/admin/personal", "Personal"),
+        nav_items = (
+            ("dashboard", "/admin/dashboard", "Dashboard"),
+            ("personas", "/admin/personas", "Personas y consumo"),
+            ("resumen_visual", "/admin/resumen", "Resumen visual"),
+            ("talma", "/admin/talma/", "TALMA"),
+            ("policia", "/admin/policia/", "POLICÍA"),
+            ("staff", "/admin/personal", "Personal"),
+            ("mesero", "/restaurante/mesa", "Mesa"),
+            ("caja", "/restaurante/caja", "Caja"),
+            ("cocina", "/restaurante/cocina", "Cocina"),
+            ("resumen", "/restaurante/resumen", "Resumen restaurante"),
         )
-        all_links = [(href, label) for _, href, label in section_links] if not is_admin else list(admin_links) + [(href, label) for _, href, label in section_links]
-        links = "".join(f'<a href="{href}">{label}</a>' for href, label in all_links if is_admin or self.restaurant_allowed(employee, next((key for key, section_href, _ in section_links if section_href == href), "")))
-        home = "/admin/dashboard" if is_admin else ("/restaurante/mesa" if permission == "mesero" else f"/restaurante/{permission}")
-        brand = "ADMINISTRACIÓN" if is_admin else "RESTAURANTE"
-        footer_link = '<a href="/admin/logout">Cerrar sesión</a>' if is_admin else '<a href="/restaurante/logout">Cerrar sesión</a>'
+        visible_items = nav_items if is_admin else [item for item in nav_items if self.restaurant_allowed(employee, item[0])]
+        links = "".join(
+            f'<a class="{"active" if key == permission else ""}" href="{href}"'
+            f'{" aria-current=\"page\"" if key == permission else ""}>{label}</a>'
+            for key, href, label in visible_items
+        )
+        home = "/admin/dashboard" if is_admin or self.restaurant_allowed(employee, "dashboard") else (visible_items[0][1] if visible_items else "/admin")
+        brand = "ADMINISTRACIÓN" if is_admin or any(key in {item[0] for item in visible_items} for key in ("dashboard", "personas", "resumen_visual", "talma", "policia", "staff")) else "RESTAURANTE"
+        footer_link = '<a href="/admin/logout">Cerrar sesión</a>'
         content = f'<div class="admin-shell"><aside class="admin-sidebar"><a class="admin-brand" href="{home}"><span class="admin-brand-mark">U</span><span class="admin-brand-copy">URPICHA<small>{brand}</small></span></a><nav class="admin-tabs">{links}</nav><div class="admin-sidebar-footer">{footer_link}</div></aside><div class="admin-main">{body}</div></div>'
-        styles = '<style>.topbar{display:none}.admin-shell{min-height:100vh;display:grid;grid-template-columns:256px minmax(0,1fr)}.admin-sidebar{position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;flex-direction:column;gap:20px;padding:24px 16px;background:#142f3e}.admin-brand{color:#fff;text-decoration:none;display:flex;gap:10px;flex:0 0 auto}.admin-sidebar .admin-tabs{display:flex;flex-direction:column;background:none;border:0;flex:0 0 auto}.admin-sidebar .admin-tabs a{color:#e5eef4}.admin-sidebar-footer{margin-top:auto;padding-top:12px}.admin-sidebar-footer a{color:white}.staff-content{max-width:1200px;margin:30px auto;padding:0 20px}.food-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}.food-card{background:white;border:1px solid #e6ebf0;border-radius:12px;padding:18px}.order-line{display:grid;grid-template-columns:minmax(0,1fr) 130px auto;gap:10px;align-items:end;margin:10px 0}.order-line select,.order-line input{width:100%;box-sizing:border-box}.kitchen-ticket{background:#fff;border-left:6px solid #1d637a;border-radius:10px;padding:18px;margin:12px 0;font-size:20px}.kitchen-ticket h2{margin:0 0 10px}@media(max-width:760px){.admin-shell{grid-template-columns:1fr}.admin-sidebar{height:auto;position:static}.admin-sidebar .admin-tabs{display:flex;flex-direction:row;flex-wrap:wrap}.order-line{grid-template-columns:1fr 90px auto}}</style>'
+        styles = """<style>
+.topbar{display:none}
+.admin-shell{min-height:100vh;display:grid;grid-template-columns:256px minmax(0,1fr);background:#f3f5f8;color:#182b39}
+.admin-sidebar{position:sticky;top:0;align-self:start;box-sizing:border-box;display:flex;flex-direction:column;gap:20px;height:100vh;overflow-y:auto;padding:24px 16px 18px;background:#142f3e;color:#f5f9fc;box-shadow:8px 0 24px rgba(15,39,52,.08)}
+.admin-brand{display:flex;align-items:center;gap:11px;min-height:54px;padding:0 8px 16px;border-bottom:1px solid rgba(229,240,248,.16);color:#fff;text-decoration:none;font-size:16px;font-weight:850;letter-spacing:.055em}
+.admin-brand-mark{display:grid;place-items:center;width:36px;height:36px;flex:0 0 36px;border-radius:11px;background:#1d637a;color:#fff;font-size:18px;font-weight:900;box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
+.admin-brand-copy{display:block;line-height:1.2}.admin-brand-copy small{display:block;margin-top:4px;color:#a9c0ca;font-size:9px;letter-spacing:.14em;font-weight:700}
+.admin-main{min-width:0}.admin-sidebar .admin-tabs{display:flex;flex-direction:column;gap:5px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none}
+.admin-sidebar .admin-tabs a{display:flex;align-items:center;min-height:42px;padding:10px 12px;border-radius:9px;color:#e5eef4;text-decoration:none;font-size:14px;font-weight:650;transition:background .16s,color .16s}
+.admin-sidebar .admin-tabs a:hover{background:#1d4052;color:#fff}.admin-sidebar .admin-tabs a.active{background:#2b5267;color:#fff;box-shadow:inset 3px 0 #66c1cc}
+.admin-sidebar-footer{margin-top:auto;padding-top:13px;border-top:1px solid rgba(229,240,248,.16)}.admin-sidebar-footer a{display:flex;align-items:center;min-height:42px;padding:9px 12px;border-radius:9px;color:#d8e5ea;text-decoration:none;font-size:14px;font-weight:650}.admin-sidebar-footer a:hover{background:#1d4052;color:#fff}
+.staff-content{max-width:1600px;margin:0 auto;padding:30px clamp(20px,3vw,44px) 48px}.staff-content>h1,.staff-content .admin-titlebar h1{margin:0;color:#182b39;font-size:clamp(25px,2.2vw,32px);letter-spacing:-.035em}.staff-content>h1+p{margin:6px 0 20px}.staff-content>.card{padding:22px 24px;margin-bottom:16px;border:1px solid #dfe6eb;border-radius:16px;box-shadow:0 5px 18px rgba(20,47,62,.05)}.staff-content .admin-titlebar{display:flex;align-items:center;gap:16px;margin:0 0 18px}.staff-content .admin-titlebar p{margin:6px 0 0;color:#607181}
+.food-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}.food-card{background:#fff;border:1px solid #dfe6eb;border-radius:14px;padding:18px}.order-line{display:grid;grid-template-columns:minmax(0,1fr) 130px auto;gap:10px;align-items:end;margin:10px 0}.order-line select,.order-line input{width:100%;box-sizing:border-box}.kitchen-ticket{background:#fff;border:1px solid #dfe6eb;border-left:5px solid #1d637a;border-radius:14px;padding:18px;margin:12px 0;font-size:18px;box-shadow:0 4px 14px rgba(20,47,62,.05)}.kitchen-ticket h2{margin:0 0 10px}
+@media(max-width:760px){.admin-shell{grid-template-columns:minmax(0,1fr);align-content:start}.admin-sidebar{position:static;height:auto;gap:12px;padding:12px 14px 10px}.admin-brand{min-height:42px;padding:0 7px 10px;font-size:15px}.admin-sidebar .admin-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}.admin-sidebar .admin-tabs a{min-height:42px;padding:8px 10px;font-size:13px}.admin-sidebar-footer{margin-top:0;padding-top:7px}.admin-sidebar-footer a{min-height:40px;padding:7px 10px;font-size:13px}.staff-content{padding:20px 14px 32px}.staff-content>.card{padding:18px 16px}.staff-content .admin-titlebar{align-items:flex-start}.order-line{grid-template-columns:minmax(0,1fr) 92px auto;gap:8px}}
+@media(max-width:420px){.admin-sidebar .admin-tabs{grid-template-columns:1fr}.order-line{grid-template-columns:minmax(0,1fr) 76px}.order-line button{grid-column:1/-1}}
+</style>"""
         self.send_html(page(title, content, styles + extra_head))
 
     def waiter_page(self, employee, query):
@@ -2695,11 +2720,13 @@ list.addEventListener('click',event=>{{if(!event.target.classList.contains('remo
             ("mesero", "/restaurante/mesa", "Mesa"),
             ("caja", "/restaurante/caja", "Caja"),
             ("cocina", "/restaurante/cocina", "Cocina"),
+            ("resumen", "/restaurante/resumen", "Resumen restaurante"),
         ]
         if not self.is_admin():
             dashboard_links = [item for item in dashboard_links if self._has_permission(item[0])]
         dashboard_nav = "".join(
-            f'<a class="{"active" if key == "dashboard" else ""}" href="{href}">{label}</a>'
+            f'<a class="{"active" if key == "dashboard" else ""}" href="{href}"'
+            f'{" aria-current=\"page\"" if key == "dashboard" else ""}>{label}</a>'
             for key, href, label in dashboard_links
         )
 
@@ -2811,8 +2838,8 @@ list.addEventListener('click',event=>{{if(!event.target.classList.contains('remo
         dashboard_styles = """<style>
 .topbar{display:none}
 .admin-shell{min-height:100vh;display:grid;grid-template-columns:256px minmax(0,1fr);background:transparent;color:#18212c}
-.admin-sidebar{position:sticky;top:0;align-self:start;display:flex;flex-direction:column;gap:28px;height:100vh;padding:24px 16px 18px;background:#142f3e;color:#f5f9fc}
-.admin-brand{display:flex;align-items:center;gap:11px;min-height:54px;padding:0 8px 16px;border-bottom:1px solid rgba(229,240,248,.16);color:#fff;font-size:16px;font-weight:850;letter-spacing:.055em}
+.admin-sidebar{position:sticky;top:0;align-self:start;box-sizing:border-box;display:flex;flex-direction:column;gap:24px;height:100vh;overflow-y:auto;padding:24px 16px 18px;background:#142f3e;color:#f5f9fc;box-shadow:8px 0 24px rgba(15,39,52,.08)}
+.admin-brand{display:flex;align-items:center;gap:11px;min-height:54px;padding:0 8px 16px;border-bottom:1px solid rgba(229,240,248,.16);color:#fff;text-decoration:none;font-size:16px;font-weight:850;letter-spacing:.055em}
 .admin-brand-mark{display:grid;place-items:center;width:36px;height:36px;flex:0 0 36px;border-radius:11px;background:#1d637a;color:#fff;font-size:18px;font-weight:900;box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
 .admin-brand-copy{display:block}.admin-brand-copy small{display:block;margin-top:3px;color:#a9c0ca;font-size:9px;letter-spacing:.14em;font-weight:700}
 .admin-main{min-width:0}
@@ -2823,7 +2850,7 @@ list.addEventListener('click',event=>{{if(!event.target.classList.contains('remo
 .admin-titlebar>a{display:inline-flex;align-items:center;min-height:40px;padding:8px 14px;border:1px solid #dbe3eb;border-radius:9px;background:#fff;color:#314c5e;font-size:14px;font-weight:750}
 .admin-titlebar>a:hover{background:#edf3f7}
 .admin-sidebar .admin-tabs{display:flex;flex-direction:column;gap:5px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none}
-.admin-sidebar .admin-tabs a{display:flex;align-items:center;min-height:42px;padding:10px 12px;border-radius:8px;color:#e5eef4;font-size:14px;font-weight:600;transition:background .16s,color .16s}
+.admin-sidebar .admin-tabs a{display:flex;align-items:center;min-height:42px;padding:10px 12px;border-radius:9px;color:#e5eef4;text-decoration:none;font-size:14px;font-weight:650;transition:background .16s,color .16s}
 .admin-sidebar .admin-tabs a:hover{background:#1d4052;color:#fff}
 .admin-sidebar .admin-tabs a.active{background:#2b5267;color:#fff;box-shadow:none}
 .admin-sidebar-footer{margin-top:auto;padding-top:13px;border-top:1px solid rgba(229,240,248,.16)}
