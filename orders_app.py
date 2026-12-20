@@ -386,16 +386,18 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS restaurant_orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, table_number TEXT NOT NULL,
                 order_date TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'abierta',
-                created_at TEXT NOT NULL, created_by TEXT NOT NULL
+                created_at TEXT NOT NULL, created_by TEXT NOT NULL,
+                takeaway INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS restaurant_extras (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
                 price REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+                category TEXT NOT NULL DEFAULT 'extra',
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS restaurant_order_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
-                category TEXT NOT NULL CHECK(category IN ('entrada','fondo','extra')),
+                category TEXT NOT NULL CHECK(category IN ('entrada','fondo','extra','bebida')),
                 item_name TEXT NOT NULL, quantity INTEGER NOT NULL DEFAULT 1,
                 unit_price REAL NOT NULL DEFAULT 0, FOREIGN KEY(order_id) REFERENCES restaurant_orders(id) ON DELETE CASCADE
             );
@@ -436,22 +438,28 @@ def init_db() -> None:
         menu_columns = {row['name'] for row in conn.execute("PRAGMA table_info(menu_items)")}
         if "price" not in menu_columns:
             conn.execute("ALTER TABLE menu_items ADD COLUMN price REAL NOT NULL DEFAULT 0")
+        restaurant_order_columns = {row["name"] for row in conn.execute("PRAGMA table_info(restaurant_orders)")}
+        if "takeaway" not in restaurant_order_columns:
+            conn.execute("ALTER TABLE restaurant_orders ADD COLUMN takeaway INTEGER NOT NULL DEFAULT 0")
+        restaurant_extra_columns = {row["name"] for row in conn.execute("PRAGMA table_info(restaurant_extras)")}
+        if "category" not in restaurant_extra_columns:
+            conn.execute("ALTER TABLE restaurant_extras ADD COLUMN category TEXT NOT NULL DEFAULT 'extra'")
         order_item_schema = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='restaurant_order_items'"
         ).fetchone()
-        if order_item_schema and "'extra'" not in (order_item_schema["sql"] or ""):
-            conn.execute("ALTER TABLE restaurant_order_items RENAME TO restaurant_order_items_before_extras")
+        if order_item_schema and "'bebida'" not in (order_item_schema["sql"] or ""):
+            conn.execute("ALTER TABLE restaurant_order_items RENAME TO restaurant_order_items_before_categories")
             conn.execute("""CREATE TABLE restaurant_order_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
-                category TEXT NOT NULL CHECK(category IN ('entrada','fondo','extra')),
+                category TEXT NOT NULL CHECK(category IN ('entrada','fondo','extra','bebida')),
                 item_name TEXT NOT NULL, quantity INTEGER NOT NULL DEFAULT 1,
                 unit_price REAL NOT NULL DEFAULT 0,
                 FOREIGN KEY(order_id) REFERENCES restaurant_orders(id) ON DELETE CASCADE
             )""")
             conn.execute("""INSERT INTO restaurant_order_items(id,order_id,category,item_name,quantity,unit_price)
                             SELECT id,order_id,category,item_name,quantity,unit_price
-                            FROM restaurant_order_items_before_extras""")
-            conn.execute("DROP TABLE restaurant_order_items_before_extras")
+                            FROM restaurant_order_items_before_categories""")
+            conn.execute("DROP TABLE restaurant_order_items_before_categories")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_restaurant_orders_date ON restaurant_orders(order_date,status)")
         jorge_seeded = conn.execute(
             "SELECT 1 FROM restaurant_app_settings WHERE setting_key='default_jorge_login_v1'"
@@ -908,6 +916,40 @@ def get_public_menu(menu_date: str):
     return menu
 
 
+RESTAURANT_PRICE_KEYS = (
+    "menu", "entry_only", "second_only", "takeaway_menu", "takeaway_entry", "takeaway_second",
+)
+
+
+def get_restaurant_prices(menu: dict | None = None) -> dict[str, float]:
+    """Return configured combo prices, falling back to the previous dish prices."""
+    menu = menu or get_public_menu(today_iso())
+    first_entry = float(menu["entrada"][0]["price"] or 0) if menu["entrada"] else 0.0
+    first_second = float(menu["fondo"][0]["price"] or 0) if menu["fondo"] else 0.0
+    defaults = {
+        "menu": first_entry + first_second,
+        "entry_only": first_entry,
+        "second_only": first_second,
+        "takeaway_menu": 0.0,
+        "takeaway_entry": 0.0,
+        "takeaway_second": 0.0,
+    }
+    with db() as conn:
+        saved = {
+            row["setting_key"].removeprefix("restaurant_price_"): row["setting_value"]
+            for row in conn.execute(
+                "SELECT setting_key,setting_value FROM restaurant_app_settings WHERE setting_key LIKE 'restaurant_price_%'"
+            )
+        }
+    for key in RESTAURANT_PRICE_KEYS:
+        if key in saved:
+            try:
+                defaults[key] = max(0.0, min(10000.0, round(float(saved[key]), 2)))
+            except (TypeError, ValueError):
+                pass
+    return defaults
+
+
 def session_value() -> str:
     expires = str(int(time.time()) + 8 * 3600)
     payload = f"admin:{expires}"
@@ -1354,7 +1396,10 @@ class AppHandler(BaseHTTPRequestHandler):
             length = 0
         raw = self.rfile.read(min(length, 2_000_000)).decode("utf-8", "replace")
         parsed = parse_qs(raw, keep_blank_values=True)
-        multi_value_fields = {"permiso", "seleccion", "cantidad"}
+        multi_value_fields = {
+            "permiso", "seleccion", "cantidad", "menu_entrada", "menu_fondo", "menu_cantidad",
+            "extra_seleccion", "extra_cantidad", "bebida_seleccion", "bebida_cantidad",
+        }
         return {k: ",".join(v) if k in multi_value_fields else (v[0] if v else "") for k, v in parsed.items()}
 
     def send_html(self, content: str, status: int = 200, headers: dict | None = None) -> None:
@@ -2625,146 +2670,213 @@ class AppHandler(BaseHTTPRequestHandler):
 .admin-sidebar .admin-tabs a:hover{background:#1d4052;color:#fff}.admin-sidebar .admin-tabs a.active{background:#2b5267;color:#fff;box-shadow:inset 3px 0 #66c1cc}
 .admin-sidebar-footer{margin-top:auto;padding-top:13px;border-top:1px solid rgba(229,240,248,.16)}.admin-sidebar-footer a{display:flex;align-items:center;min-height:42px;padding:9px 12px;border-radius:9px;color:#d8e5ea;text-decoration:none;font-size:14px;font-weight:650}.admin-sidebar-footer a:hover{background:#1d4052;color:#fff}
 .staff-content{max-width:1600px;margin:0 auto;padding:30px clamp(20px,3vw,44px) 48px}.staff-content>h1,.staff-content .admin-titlebar h1{margin:0;color:#182b39;font-size:clamp(25px,2.2vw,32px);letter-spacing:-.035em}.staff-content>h1+p{margin:6px 0 20px}.staff-content>.card{padding:22px 24px;margin-bottom:16px;border:1px solid #dfe6eb;border-radius:16px;box-shadow:0 5px 18px rgba(20,47,62,.05)}.staff-content .admin-titlebar{display:flex;align-items:center;gap:16px;margin:0 0 18px}.staff-content .admin-titlebar p{margin:6px 0 0;color:#607181}
-.food-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}.food-card{background:#fff;border:1px solid #dfe6eb;border-radius:14px;padding:18px}.order-line{display:grid;grid-template-columns:minmax(0,1fr) 130px auto;gap:10px;align-items:end;margin:10px 0}.order-line select,.order-line input{width:100%;box-sizing:border-box}.kitchen-ticket{background:#fff;border:1px solid #dfe6eb;border-left:5px solid #1d637a;border-radius:14px;padding:18px;margin:12px 0;font-size:18px;box-shadow:0 4px 14px rgba(20,47,62,.05)}.kitchen-ticket h2{margin:0 0 10px}
-@media(max-width:760px){.admin-shell{grid-template-columns:minmax(0,1fr);align-content:start}.admin-sidebar{position:static;height:auto;gap:12px;padding:12px 14px 10px}.admin-brand{min-height:42px;padding:0 7px 10px;font-size:15px}.admin-sidebar .admin-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}.admin-sidebar .admin-tabs a{min-height:42px;padding:8px 10px;font-size:13px}.admin-sidebar-footer{margin-top:0;padding-top:7px}.admin-sidebar-footer a{min-height:40px;padding:7px 10px;font-size:13px}.staff-content{padding:20px 14px 32px}.staff-content>.card{padding:18px 16px}.staff-content .admin-titlebar{align-items:flex-start}.order-line{grid-template-columns:minmax(0,1fr) 92px auto;gap:8px}}
-@media(max-width:420px){.admin-sidebar .admin-tabs{grid-template-columns:1fr}.order-line{grid-template-columns:minmax(0,1fr) 76px}.order-line button{grid-column:1/-1}}
+.food-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}.food-card{background:#fff;border:1px solid #dfe6eb;border-radius:14px;padding:18px}.order-line{display:grid;grid-template-columns:minmax(0,1fr) 120px auto;gap:10px;align-items:end;margin:10px 0}.order-line select,.order-line input{width:100%;box-sizing:border-box}.meal-line{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 92px auto}.order-category{margin:18px 0;padding:18px;border:1px solid #e3e9ed;border-radius:14px;background:#fbfcfd}.order-category h2{margin:3px 0 8px;color:#203849}.order-category .muted{margin:4px 0 12px}.order-kicker{font-size:10px;font-weight:850;letter-spacing:.14em;color:#1d637a}.takeaway-choice{display:flex;align-items:center;gap:12px;margin:18px 0;padding:15px;border:1px solid #cfe1e8;border-radius:12px;background:#f1f8fa;cursor:pointer}.takeaway-choice input{width:20px;height:20px;flex:0 0 20px;margin:0}.takeaway-choice span,.takeaway-choice small{display:block}.takeaway-choice small{margin-top:3px;color:#607181;font-weight:400}.takeaway-badge{display:inline-block;margin-left:8px;padding:4px 8px;border-radius:7px;background:#eaf4f6;color:#1d637a;font-size:11px;vertical-align:middle}.kitchen-ticket{background:#fff;border:1px solid #dfe6eb;border-left:5px solid #1d637a;border-radius:14px;padding:18px;margin:12px 0;font-size:18px;box-shadow:0 4px 14px rgba(20,47,62,.05)}.kitchen-ticket h2{margin:0 0 10px}
+@media(max-width:760px){.admin-shell{grid-template-columns:minmax(0,1fr);align-content:start}.admin-sidebar{position:static;height:auto;gap:12px;padding:12px 14px 10px}.admin-brand{min-height:42px;padding:0 7px 10px;font-size:15px}.admin-sidebar .admin-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}.admin-sidebar .admin-tabs a{min-height:42px;padding:8px 10px;font-size:13px}.admin-sidebar-footer{margin-top:0;padding-top:7px}.admin-sidebar-footer a{min-height:40px;padding:7px 10px;font-size:13px}.staff-content{padding:20px 14px 32px}.staff-content>.card{padding:18px 16px}.staff-content .admin-titlebar{align-items:flex-start}.order-line,.meal-line{grid-template-columns:minmax(0,1fr) 92px;gap:8px}.meal-line>div:first-child{grid-column:1/-1}.order-line button{grid-column:1/-1}}
+@media(max-width:420px){.admin-sidebar .admin-tabs{grid-template-columns:1fr}.order-line,.meal-line{grid-template-columns:minmax(0,1fr)}.meal-line>div:first-child{grid-column:auto}}
 </style>"""
         self.send_html(page(title, content, styles + extra_head))
 
     def waiter_page(self, employee, query):
         today = today_iso()
         menu = get_public_menu(today)
+        prices = get_restaurant_prices(menu)
         with db() as conn:
             tables = conn.execute("SELECT * FROM restaurant_tables WHERE active=1 ORDER BY CAST(table_number AS INTEGER),table_number").fetchall()
-            extras = conn.execute("SELECT * FROM restaurant_extras WHERE active=1 ORDER BY name COLLATE NOCASE").fetchall()
-        options = "".join(f'<option>{esc(t["table_number"])}</option>' for t in tables)
-        if not options: options = '<option value="">No hay mesas activas</option>'
-        item_options = "".join(
-            f'<option value="menu|{item["id"]}">{esc(item["name"])} · {"Entrada" if category == "entrada" else "Segundo"}</option>'
-            for category in ("entrada", "fondo") for item in menu[category]
-        )
-        if extras:
-            item_options += '<optgroup label="Extras">' + "".join(
-                f'<option value="extra|{item["id"]}">{esc(item["name"])} · Extra</option>' for item in extras
-            ) + "</optgroup>"
-        if not item_options: item_options = '<option value="">No hay platos o extras disponibles</option>'
+            extras = conn.execute("SELECT * FROM restaurant_extras WHERE active=1 AND category='extra' ORDER BY name COLLATE NOCASE").fetchall()
+            beverages = conn.execute("SELECT * FROM restaurant_extras WHERE active=1 AND category='bebida' ORDER BY name COLLATE NOCASE").fetchall()
+        table_options = "".join(f'<option>{esc(t["table_number"])}</option>' for t in tables) or '<option value="">No hay mesas activas</option>'
+        entry_options = '<option value="">Sin entrada</option>' + "".join(f'<option value="{item["id"]}">{esc(item["name"])}</option>' for item in menu["entrada"])
+        second_options = '<option value="">Sin segundo</option>' + "".join(f'<option value="{item["id"]}">{esc(item["name"])}</option>' for item in menu["fondo"])
+        extra_options = '<option value="">Selecciona un extra</option>' + "".join(f'<option value="{item["id"]}">{esc(item["name"])} · S/ {float(item["price"] or 0):.2f}</option>' for item in extras)
+        beverage_options = '<option value="">Selecciona una bebida</option>' + "".join(f'<option value="{item["id"]}">{esc(item["name"])} · S/ {float(item["price"] or 0):.2f}</option>' for item in beverages)
+        menu_row = f'<div class="order-line meal-line"><div><label>Entrada</label><select name="menu_entrada">{entry_options}</select></div><div><label>Segundo</label><select name="menu_fondo">{second_options}</select></div><div><label>Cantidad</label><input name="menu_cantidad" type="number" min="1" max="30" value="1"></div><button type="button" class="btn small secondary remove-line">Quitar</button></div>'
+        extra_row = f'<div class="order-line"><div><label>Extra</label><select name="extra_seleccion">{extra_options}</select></div><div><label>Cantidad</label><input name="extra_cantidad" type="number" min="1" max="30" value="1"></div><button type="button" class="btn small secondary remove-line">Quitar</button></div>'
+        drink_row = f'<div class="order-line"><div><label>Bebida</label><select name="bebida_seleccion">{beverage_options}</select></div><div><label>Cantidad</label><input name="bebida_cantidad" type="number" min="1" max="30" value="1"></div><button type="button" class="btn small secondary remove-line">Quitar</button></div>'
         notice = '<div class="notice ok">Comanda enviada a cocina.</div>' if query.get("ok") else ""
         if query.get("error"):
             notice = f'<div class="notice error">{esc(query["error"])}</div>'
-        first_line = f'<div class="order-line"><div><label>Plato del menú o extra</label><select name="seleccion" required>{item_options}</select></div><div><label>Cantidad</label><input name="cantidad" type="number" min="1" max="30" value="1" required></div><button type="button" class="btn small secondary remove-line">Quitar</button></div>'
-        body = f'''<main class="staff-content"><div class="admin-titlebar"><div><h1>Mesa</h1><p class="muted">Elige el plato y cuántas unidades van para cada mesa · {esc(fecha_con_dia(today))}</p></div></div>{notice}
-<form method="post" action="/restaurante/mesa" class="card"><label>Mesa</label><select name="mesa" required>{options}</select><h2>Platos y extras</h2><div id="order-lines">{first_line}</div><div class="actions"><button type="button" id="add-order-line" class="btn secondary">Añadir otro plato o extra</button><button type="submit">Enviar comanda</button></div></form></main>
+        body = f'''<main class="staff-content"><div class="admin-titlebar"><div><h1>Mesa</h1><p class="muted">Prepara la comanda para cada mesa · {esc(fecha_con_dia(today))}</p></div></div>{notice}
+<form method="post" action="/restaurante/mesa" class="card waiter-order"><label>Mesa</label><select name="mesa" required>{table_options}</select>
+<section class="order-category"><div><span class="order-kicker">OPCIÓN 1</span><h2>Menú del día</h2><p class="muted">Completo S/ {prices['menu']:.2f} · solo entrada S/ {prices['entry_only']:.2f} · solo segundo S/ {prices['second_only']:.2f}. Elige “Sin entrada” o “Sin segundo” para pedir solo una parte.</p></div><div id="menu-lines">{menu_row}</div><button type="button" class="btn secondary add-line" data-target="menu-lines">Añadir otra opción de menú</button></section>
+<section class="order-category"><span class="order-kicker">OPCIÓN 2</span><h2>Extras</h2>{'<div id="extra-lines">'+extra_row+'</div><button type="button" class="btn secondary add-line" data-target="extra-lines">Añadir otro extra</button>' if extras else '<p class="muted">No hay extras disponibles. Caja puede agregarlos.</p>'}</section>
+<section class="order-category"><span class="order-kicker">OPCIÓN 3</span><h2>Bebidas</h2>{'<div id="drink-lines">'+drink_row+'</div><button type="button" class="btn secondary add-line" data-target="drink-lines">Añadir otra bebida</button>' if beverages else '<p class="muted">No hay bebidas disponibles. Caja puede agregarlas.</p>'}</section>
+<label class="takeaway-choice"><input type="checkbox" name="para_llevar" value="1"><span><b>Para llevar</b><small>Se aplicará el recargo según el tipo de menú elegido.</small></span></label><button type="submit">Enviar comanda</button></form></main>
 <script>
-(()=>{{const list=document.getElementById('order-lines');const add=document.getElementById('add-order-line');
-add.addEventListener('click',()=>{{const row=list.querySelector('.order-line').cloneNode(true);row.querySelector('select').selectedIndex=0;row.querySelector('input').value=1;list.appendChild(row);}});
-list.addEventListener('click',event=>{{if(!event.target.classList.contains('remove-line'))return;const rows=list.querySelectorAll('.order-line');if(rows.length>1)event.target.closest('.order-line').remove();else{{rows[0].querySelector('select').selectedIndex=0;rows[0].querySelector('input').value=1;}}}});
-}})();
+(()=>{{document.querySelectorAll('.add-line').forEach(button=>button.addEventListener('click',()=>{{const list=document.getElementById(button.dataset.target);const row=list.querySelector('.order-line').cloneNode(true);row.querySelectorAll('select').forEach(s=>s.selectedIndex=0);row.querySelectorAll('input').forEach(i=>i.value=1);list.appendChild(row);}}));document.querySelector('.waiter-order').addEventListener('click',event=>{{if(!event.target.classList.contains('remove-line'))return;const row=event.target.closest('.order-line'),list=row.parentElement;if(list.querySelectorAll('.order-line').length>1)row.remove();else{{row.querySelectorAll('select').forEach(s=>s.selectedIndex=0);row.querySelectorAll('input').forEach(i=>i.value=1);}}}});}})();
 </script>'''
         self.restaurant_shell("Mesa", body, employee, "mesero")
 
     def save_restaurant_order(self, employee):
         form = self.read_form()
         table = form.get("mesa", "").strip()
-        selections = [value for value in form.get("seleccion", "").split(",") if value]
-        quantities = [value for value in form.get("cantidad", "").split(",") if value]
-        if not selections or len(selections) != len(quantities) or len(selections) > 30:
-            self.redirect(f"/restaurante/mesa?{urlencode({'error':'Elige al menos un plato y una cantidad válida.'})}")
+        today = today_iso()
+        menu = get_public_menu(today)
+        prices = get_restaurant_prices(menu)
+        takeaway = form.get("para_llevar") in ("1", "on", "true")
+
+        def values(key):
+            if key not in form:
+                return []
+            raw = form.get(key, "")
+            return raw.split(",")
+
+        entry_ids, second_ids = values("menu_entrada"), values("menu_fondo")
+        menu_quantities = values("menu_cantidad")
+        if not (len(entry_ids) == len(second_ids) == len(menu_quantities)) or len(entry_ids) > 30:
+            self.redirect(f"/restaurante/mesa?{urlencode({'error':'Revisa las opciones y cantidades del menú.'})}")
             return
+        extra_ids, extra_quantities = values("extra_seleccion"), values("extra_cantidad")
+        drink_ids, drink_quantities = values("bebida_seleccion"), values("bebida_cantidad")
+        if len(extra_ids) != len(extra_quantities) or len(drink_ids) != len(drink_quantities):
+            self.redirect(f"/restaurante/mesa?{urlencode({'error':'Revisa las selecciones y cantidades de extras y bebidas.'})}")
+            return
+
         with db() as conn:
-            active=conn.execute("SELECT 1 FROM restaurant_tables WHERE table_number=? AND active=1",(table,)).fetchone()
+            active = conn.execute("SELECT 1 FROM restaurant_tables WHERE table_number=? AND active=1", (table,)).fetchone()
             if not active:
                 self.redirect(f"/restaurante/mesa?{urlencode({'error':'Selecciona una mesa activa.'})}")
                 return
-            items=[]
-            for selection, raw_quantity in zip(selections, quantities):
+            items = []
+            for entry_id, second_id, raw_quantity in zip(entry_ids, second_ids, menu_quantities):
+                if not entry_id and not second_id:
+                    continue
                 try:
-                    source, raw_id = selection.split("|", 1)
-                    item_id = int(raw_id)
                     quantity = int(raw_quantity)
-                except (ValueError, TypeError):
-                    self.redirect(f"/restaurante/mesa?{urlencode({'error':'Hay una selección o cantidad inválida.'})}")
-                    return
-                if not 1 <= quantity <= 30:
+                    if not 1 <= quantity <= 30:
+                        raise ValueError
+                except (TypeError, ValueError):
                     self.redirect(f"/restaurante/mesa?{urlencode({'error':'La cantidad debe estar entre 1 y 30.'})}")
                     return
-                if source == "menu":
-                    item = conn.execute("SELECT category,name,price FROM menu_items WHERE id=? AND menu_date=? AND active=1", (item_id,today_iso())).fetchone()
-                    if not item:
-                        self.redirect(f"/restaurante/mesa?{urlencode({'error':'Ese plato ya no está en el menú de hoy.'})}")
-                        return
-                    items.append((item["category"], item["name"], quantity, float(item["price"] or 0)))
-                elif source == "extra":
-                    item = conn.execute("SELECT name,price FROM restaurant_extras WHERE id=? AND active=1", (item_id,)).fetchone()
-                    if not item:
-                        self.redirect(f"/restaurante/mesa?{urlencode({'error':'Ese extra ya no está disponible.'})}")
-                        return
-                    items.append(("extra", item["name"], quantity, float(item["price"] or 0)))
-                else:
-                    self.redirect(f"/restaurante/mesa?{urlencode({'error':'La selección no pertenece al menú.'})}")
+                entry = conn.execute("SELECT name FROM menu_items WHERE id=? AND menu_date=? AND category='entrada' AND active=1", (entry_id, today)).fetchone() if entry_id else None
+                second = conn.execute("SELECT name FROM menu_items WHERE id=? AND menu_date=? AND category='fondo' AND active=1", (second_id, today)).fetchone() if second_id else None
+                if (entry_id and not entry) or (second_id and not second):
+                    self.redirect(f"/restaurante/mesa?{urlencode({'error':'Una opción ya no pertenece al menú de hoy.'})}")
                     return
-            cursor=conn.execute("INSERT INTO restaurant_orders(table_number,order_date,created_at,created_by) VALUES(?,?,?,?)",(table,today_iso(),now_iso(),employee["display_name"]))
-            for category,name,quantity,price in items:
-                conn.execute("INSERT INTO restaurant_order_items(order_id,category,item_name,quantity,unit_price) VALUES(?,?,?,?,?)",(cursor.lastrowid,category,name,quantity,price))
+                if entry and second:
+                    kind, price = "Menú", prices["menu"]
+                    items.append(("entrada", entry["name"], quantity, price))
+                    items.append(("fondo", second["name"], quantity, 0.0))
+                elif entry:
+                    kind, price = "Solo entrada", prices["entry_only"]
+                    items.append(("entrada", entry["name"], quantity, price))
+                else:
+                    kind, price = "Solo segundo", prices["second_only"]
+                    items.append(("fondo", second["name"], quantity, price))
+                if takeaway:
+                    fee_key = "takeaway_menu" if entry and second else "takeaway_entry" if entry else "takeaway_second"
+                    if prices[fee_key] > 0:
+                        items.append(("extra", f"Recargo para llevar · {kind}", quantity, prices[fee_key]))
+
+            for source, ids, quantities, category in (
+                ("extra", extra_ids, extra_quantities, "extra"),
+                ("bebida", drink_ids, drink_quantities, "bebida"),
+            ):
+                for raw_id, raw_quantity in zip(ids, quantities):
+                    if not raw_id:
+                        continue
+                    try:
+                        item_id, quantity = int(raw_id), int(raw_quantity)
+                        if not 1 <= quantity <= 30:
+                            raise ValueError
+                    except (TypeError, ValueError):
+                        self.redirect(f"/restaurante/mesa?{urlencode({'error':'Hay una selección o cantidad inválida.'})}")
+                        return
+                    item = conn.execute("SELECT name,price FROM restaurant_extras WHERE id=? AND active=1 AND category=?", (item_id, category)).fetchone()
+                    if not item:
+                        self.redirect(f"/restaurante/mesa?{urlencode({'error':f'Ese {source} ya no está disponible.'})}")
+                        return
+                    items.append((category, item["name"], quantity, float(item["price"] or 0)))
+            if not items:
+                self.redirect(f"/restaurante/mesa?{urlencode({'error':'Añade un menú, extra o bebida a la comanda.'})}")
+                return
+            cursor = conn.execute(
+                "INSERT INTO restaurant_orders(table_number,order_date,created_at,created_by,takeaway) VALUES(?,?,?,?,?)",
+                (table, today, now_iso(), employee["display_name"], int(takeaway)),
+            )
+            conn.executemany(
+                "INSERT INTO restaurant_order_items(order_id,category,item_name,quantity,unit_price) VALUES(?,?,?,?,?)",
+                [(cursor.lastrowid, category, name, quantity, price) for category, name, quantity, price in items],
+            )
         self.redirect("/restaurante/mesa?ok=1")
 
     def cashier_page(self, employee, query):
-        date_value = today_iso(); menu=get_public_menu(date_value)
+        today = today_iso()
+        menu = get_public_menu(today)
+        prices = get_restaurant_prices(menu)
         with db() as conn:
-            extras = conn.execute("SELECT * FROM restaurant_extras WHERE active=1 ORDER BY name COLLATE NOCASE").fetchall()
-            orders=conn.execute("SELECT id,table_number,created_at,status,(SELECT COALESCE(SUM(quantity*unit_price),0) FROM restaurant_order_items i WHERE i.order_id=o.id) total FROM restaurant_orders o WHERE order_date=? ORDER BY id DESC",(date_value,)).fetchall()
-        inputs="".join(f'<div class="actions"><label style="flex:1">{esc(r["name"])}</label><input aria-label="Precio de {esc(r["name"])}" name="precio|{r["id"]}" type="number" min="0" step="0.10" value="{float(r["price"] or 0):.2f}" required></div>' for cat in ("entrada","fondo") for r in menu[cat])
-        extra_inputs="".join(f'<div class="actions"><label style="flex:1">{esc(r["name"])}</label><input aria-label="Precio de {esc(r["name"])}" name="extra_price|{r["id"]}" type="number" min="0" step="0.10" value="{float(r["price"] or 0):.2f}" required></div>' for r in extras) or '<p class="muted">Aún no hay extras. Agrega opciones como gaseosas o postres.</p>'
-        rows="".join(f'<tr><td>Mesa {esc(o["table_number"])}</td><td>{esc(o["created_at"][11:16])}</td><td>S/ {float(o["total"]):.2f}</td><td>{esc(o["status"])}</td></tr>' for o in orders) or '<tr><td colspan="4">Sin comandas.</td></tr>'
-        notice = '<div class="notice ok">Precios y extras guardados.</div>' if query.get("ok") else ""
-        if query.get("error"): notice = f'<div class="notice error">{esc(query["error"])}</div>'
-        body=f'''<main class="staff-content"><h1>Caja</h1>{notice}
-<section class="card"><h2>Precios del menú de hoy</h2><form method="post" action="/restaurante/caja"><h3>Platos</h3>{inputs}<h3>Extras disponibles</h3>{extra_inputs}<button>Guardar precios</button></form></section>
-<section class="card"><h2>Añadir extra para las mesas</h2><p class="muted">Ejemplo: Coca-Cola, agua, postre u otro adicional.</p><form method="post" action="/restaurante/caja" class="actions"><div><label>Nombre del extra</label><input name="extra_nombre" maxlength="80" required placeholder="Coca-Cola"></div><div><label>Precio (S/)</label><input name="extra_precio" type="number" min="0" step="0.10" required placeholder="5.00"></div><button>Añadir extra</button></form></section>
-<section class="card"><h2>Comandas y totales</h2><div class="table-wrap"><table><thead><tr><th>Mesa</th><th>Hora</th><th>Total</th><th>Estado</th></tr></thead><tbody>{rows}</tbody></table></div></section></main>'''
-        self.restaurant_shell("Caja",body,employee,"caja")
+            items = conn.execute("SELECT * FROM restaurant_extras WHERE active=1 ORDER BY category,name COLLATE NOCASE").fetchall()
+            orders = conn.execute("SELECT id,table_number,created_at,status,takeaway,(SELECT COALESCE(SUM(quantity*unit_price),0) FROM restaurant_order_items i WHERE i.order_id=o.id) total FROM restaurant_orders o WHERE order_date=? ORDER BY id DESC", (today,)).fetchall()
+        price_labels = {"menu":"Menú completo", "entry_only":"Solo entrada", "second_only":"Solo segundo", "takeaway_menu":"Recargo para llevar · menú", "takeaway_entry":"Recargo para llevar · solo entrada", "takeaway_second":"Recargo para llevar · solo segundo"}
+        price_inputs = "".join(f'<label class="price-setting">{label}<span><b>S/</b><input name="precio_config|{key}" type="number" min="0" max="10000" step="0.10" value="{prices[key]:.2f}" required></span></label>' for key,label in price_labels.items())
+        item_inputs = "".join(f'<div class="price-item"><label>{esc(item["name"])}</label><select name="extra_category|{item["id"]}" aria-label="Tipo de {esc(item["name"])}"><option value="extra" {"selected" if item["category"]=="extra" else ""}>Extra</option><option value="bebida" {"selected" if item["category"]=="bebida" else ""}>Bebida</option></select><span><b>S/</b><input name="extra_price|{item["id"]}" type="number" min="0" max="10000" step="0.10" value="{float(item["price"] or 0):.2f}" required></span></div>' for item in items) or '<p class="muted">Aún no hay extras ni bebidas cargados.</p>'
+        rows = "".join(f'<tr><td>Mesa {esc(order["table_number"])}</td><td>{esc(order["created_at"][11:16])}</td><td>{"Para llevar" if order["takeaway"] else "En mesa"}</td><td>S/ {float(order["total"]):.2f}</td><td>{esc(order["status"])}</td></tr>' for order in orders) or '<tr><td colspan="5">Sin comandas.</td></tr>'
+        notice = '<div class="notice ok">Precios y productos guardados.</div>' if query.get("ok") else ""
+        if query.get("error"):
+            notice = f'<div class="notice error">{esc(query["error"])}</div>'
+        body=f'''<main class="staff-content"><div class="admin-titlebar"><div><h1>Caja</h1><p class="muted">Configura los precios del menú, extras y bebidas.</p></div></div>{notice}
+<section class="card"><h2>Precios del menú</h2><p class="muted">Define el precio del menú completo y de cada opción cuando se pide solo una parte. Configura también el recargo para llevar.</p><form method="post" action="/restaurante/caja"><div class="price-settings-grid">{price_inputs}</div><button>Guardar precios del menú</button></form></section>
+<section class="card"><h2>Extras y bebidas</h2><p class="muted">Ajusta cada precio o cambia su tipo. Los cambios se aplican a nuevas comandas.</p><form method="post" action="/restaurante/caja">{item_inputs}<button>Guardar extras y bebidas</button></form></section>
+<section class="card"><h2>Añadir producto</h2><form method="post" action="/restaurante/caja" class="actions add-product"><div><label>Nombre</label><input name="extra_nombre" maxlength="80" required placeholder="Gaseosa, agua, postre..."></div><div><label>Tipo</label><select name="extra_categoria"><option value="extra">Extra</option><option value="bebida">Bebida</option></select></div><div><label>Precio (S/)</label><input name="extra_precio" type="number" min="0" max="10000" step="0.10" required placeholder="5.00"></div><button>Añadir producto</button></form></section>
+<section class="card"><h2>Comandas del día</h2><div class="table-wrap"><table><thead><tr><th>Mesa</th><th>Hora</th><th>Entrega</th><th>Total</th><th>Estado</th></tr></thead><tbody>{rows}</tbody></table></div></section></main>'''
+        extra = '''<style>
+.price-settings-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:16px 0 20px}.price-setting{display:grid;gap:6px;padding:14px;border:1px solid #e3e9ed;border-radius:12px;background:#f8fafb;font-size:13px;font-weight:700}.price-setting span,.price-item span{display:flex;align-items:center;gap:6px}.price-setting input,.price-item input{min-width:0;width:100%;box-sizing:border-box}.price-item{display:grid;grid-template-columns:minmax(150px,1fr) minmax(110px,180px) minmax(120px,180px);gap:12px;align-items:center;margin:9px 0;padding:10px 12px;border:1px solid #e6ebef;border-radius:10px}.price-item label{margin:0}.price-item select{width:100%;box-sizing:border-box}.add-product{align-items:end}.add-product>div{flex:1;min-width:150px}.add-product input,.add-product select{width:100%;box-sizing:border-box}@media(max-width:760px){.price-settings-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.price-item{grid-template-columns:1fr 1fr}.price-item label{grid-column:1/-1}}@media(max-width:480px){.price-settings-grid,.price-item{grid-template-columns:1fr}.price-item label{grid-column:auto}}
+</style>'''
+        self.restaurant_shell("Caja", body, employee, "caja", extra)
 
     def save_restaurant_prices(self, employee):
-        form=self.read_form()
+        form = self.read_form()
         with db() as conn:
-            for key,value in form.items():
-                if not key.startswith("precio|"): continue
-                try: ident=int(key.split("|",1)[1]); price=round(float(value),2)
-                except ValueError: continue
-                if price<0 or price>10000: continue
-                conn.execute("UPDATE menu_items SET price=? WHERE id=? AND menu_date=?",(price,ident,today_iso()))
-            for key,value in form.items():
-                if not key.startswith("extra_price|"): continue
-                try: ident=int(key.split("|",1)[1]); price=round(float(value),2)
-                except ValueError: continue
-                if price<0 or price>10000: continue
-                conn.execute("UPDATE restaurant_extras SET price=? WHERE id=? AND active=1",(price,ident))
+            for key in RESTAURANT_PRICE_KEYS:
+                raw = form.get(f"precio_config|{key}")
+                if raw is None:
+                    continue
+                try:
+                    price = round(float(raw), 2)
+                except (TypeError, ValueError):
+                    self.redirect(f"/restaurante/caja?{urlencode({'error':'Hay un precio del menú inválido.'})}")
+                    return
+                if not 0 <= price <= 10000:
+                    self.redirect(f"/restaurante/caja?{urlencode({'error':'Los precios deben estar entre S/ 0 y S/ 10 000.'})}")
+                    return
+                conn.execute("INSERT INTO restaurant_app_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (f"restaurant_price_{key}", f"{price:.2f}"))
+            for key, value in form.items():
+                if key.startswith("extra_price|"):
+                    try:
+                        ident = int(key.split("|",1)[1]); price = round(float(value),2)
+                    except (ValueError, TypeError):
+                        continue
+                    if 0 <= price <= 10000:
+                        category = form.get(f"extra_category|{ident}", "extra")
+                        if category in ("extra", "bebida"):
+                            conn.execute("UPDATE restaurant_extras SET price=?,category=? WHERE id=? AND active=1", (price,category,ident))
             extra_name = form.get("extra_nombre", "").strip()
             if extra_name:
-                try: extra_price=round(float(form.get("extra_precio", "")),2)
-                except ValueError:
-                    self.redirect(f"/restaurante/caja?{urlencode({'error':'Ingresa un precio válido para el extra.'})}")
+                try:
+                    extra_price = round(float(form.get("extra_precio", "")), 2)
+                except (ValueError, TypeError):
+                    self.redirect(f"/restaurante/caja?{urlencode({'error':'Ingresa un precio válido para el producto.'})}")
                     return
-                if not 0 <= extra_price <= 10000:
-                    self.redirect(f"/restaurante/caja?{urlencode({'error':'El precio del extra debe estar entre S/ 0 y S/ 10 000.'})}")
+                category = form.get("extra_categoria", "extra")
+                if category not in ("extra", "bebida") or not 0 <= extra_price <= 10000:
+                    self.redirect(f"/restaurante/caja?{urlencode({'error':'Revisa el tipo y el precio del producto.'})}")
                     return
                 existing = conn.execute("SELECT id FROM restaurant_extras WHERE lower(name)=lower(?)", (extra_name,)).fetchone()
                 if existing:
-                    conn.execute("UPDATE restaurant_extras SET price=?,active=1 WHERE id=?", (extra_price, existing["id"]))
+                    conn.execute("UPDATE restaurant_extras SET price=?,category=?,active=1 WHERE id=?", (extra_price,category,existing["id"]))
                 else:
-                    conn.execute("INSERT INTO restaurant_extras(name,price,created_at) VALUES(?,?,?)", (extra_name,extra_price,now_iso()))
-            conn.execute("UPDATE restaurant_order_items SET unit_price=COALESCE((SELECT price FROM menu_items WHERE menu_items.menu_date=? AND menu_items.category=restaurant_order_items.category AND menu_items.name=restaurant_order_items.item_name),unit_price) WHERE order_id IN (SELECT id FROM restaurant_orders WHERE status='abierta' AND order_date=?)",(today_iso(),today_iso()))
-            conn.execute("""UPDATE restaurant_order_items SET unit_price=COALESCE(
-                (SELECT price FROM restaurant_extras WHERE restaurant_extras.name=restaurant_order_items.item_name AND active=1),unit_price)
-                WHERE category='extra' AND order_id IN
-                (SELECT id FROM restaurant_orders WHERE status='abierta' AND order_date=?)""",(today_iso(),))
+                    conn.execute("INSERT INTO restaurant_extras(name,price,category,created_at) VALUES(?,?,?,?)", (extra_name,extra_price,category,now_iso()))
         self.redirect("/restaurante/caja?ok=1")
 
     def kitchen_page(self, employee, query):
         with db() as conn:
-            orders=conn.execute("SELECT o.id,o.table_number,i.category,i.item_name,i.quantity FROM restaurant_orders o JOIN restaurant_order_items i ON i.order_id=o.id WHERE o.order_date=? AND o.status='abierta' AND i.category IN ('entrada','fondo') ORDER BY o.id,i.category,i.id",(today_iso(),)).fetchall()
+            orders=conn.execute("SELECT o.id,o.table_number,o.takeaway,i.category,i.item_name,i.quantity FROM restaurant_orders o JOIN restaurant_order_items i ON i.order_id=o.id WHERE o.order_date=? AND o.status='abierta' ORDER BY o.id,i.category,i.id",(today_iso(),)).fetchall()
         grouped={}
-        for r in orders: grouped.setdefault(r["id"],{"mesa":r["table_number"],"entrada":[],"fondo":[]})[r["category"]].append(f'{r["quantity"]} × {esc(r["item_name"])}')
-        tickets="".join(f'<article class="kitchen-ticket"><h2>Mesa {esc(o["mesa"])}</h2><div>Entradas: {", ".join(o["entrada"]) or "—"}</div><div>Segundos: {", ".join(o["fondo"]) or "—"}</div><form method="post" action="/restaurante/cocina"><input type="hidden" name="id" value="{oid}"><button>Marcar listo</button></form></article>' for oid,o in grouped.items()) or '<div class="card">No hay comandas pendientes.</div>'
+        for r in orders:
+            order=grouped.setdefault(r["id"],{"mesa":r["table_number"],"takeaway":bool(r["takeaway"]),"entrada":[],"fondo":[],"adicionales":[]})
+            key=r["category"] if r["category"] in ("entrada","fondo") else "adicionales"
+            if not r["item_name"].startswith("Recargo para llevar"):
+                order[key].append(f'{r["quantity"]} × {esc(r["item_name"])}')
+        tickets="".join(f'<article class="kitchen-ticket"><h2>Mesa {esc(o["mesa"])} {"<span class=\"takeaway-badge\">PARA LLEVAR</span>" if o["takeaway"] else ""}</h2><div>Entradas: {", ".join(o["entrada"]) or "—"}</div><div>Segundos: {", ".join(o["fondo"]) or "—"}</div>{"<div>Extras y bebidas: "+", ".join(o["adicionales"])+"</div>" if o["adicionales"] else ""}<form method="post" action="/restaurante/cocina"><input type="hidden" name="id" value="{oid}"><button>Marcar listo</button></form></article>' for oid,o in grouped.items()) or '<div class="card">No hay comandas pendientes.</div>'
         body=f'<main class="staff-content"><h1>Cocina</h1><p class="muted">Comandas pendientes · se actualiza automáticamente.</p>{tickets}</main>'
         self.restaurant_shell("Cocina",body,employee,"cocina", '<meta http-equiv="refresh" content="8">')
 
@@ -2790,7 +2902,7 @@ list.addEventListener('click',event=>{{if(!event.target.classList.contains('remo
             ).fetchone()[0]
         status_counts = {row["status"]: int(row["qty"]) for row in status}
         item_rows = "".join(
-            f'<tr><td>{"Entrada" if row["category"] == "entrada" else "Extra" if row["category"] == "extra" else "Segundo"}</td><td>{esc(row["item_name"])}</td><td>{int(row["qty"])}</td><td>S/ {float(row["total"] or 0):.2f}</td></tr>'
+            f'<tr><td>{"Entrada" if row["category"] == "entrada" else "Bebida" if row["category"] == "bebida" else "Extra" if row["category"] == "extra" else "Segundo"}</td><td>{esc(row["item_name"])}</td><td>{int(row["qty"])}</td><td>S/ {float(row["total"] or 0):.2f}</td></tr>'
             for row in items
         ) or '<tr><td colspan="4">Aún no hay comandas.</td></tr>'
         body = f'''<main class="staff-content"><h1>Resumen del día</h1><p class="muted">{esc(fecha_con_dia(today))}</p>
