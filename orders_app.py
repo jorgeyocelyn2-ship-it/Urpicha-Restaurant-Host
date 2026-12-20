@@ -389,6 +389,20 @@ def init_db() -> None:
                 created_at TEXT NOT NULL, created_by TEXT NOT NULL,
                 takeaway INTEGER NOT NULL DEFAULT 0, paid INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS restaurant_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_at TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                details TEXT NOT NULL,
+                event_date TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS restaurant_audit_no_update
+            BEFORE UPDATE ON restaurant_audit_log
+            BEGIN SELECT RAISE(ABORT, 'El registro es de solo lectura'); END;
+            CREATE TRIGGER IF NOT EXISTS restaurant_audit_no_delete
+            BEFORE DELETE ON restaurant_audit_log
+            BEGIN SELECT RAISE(ABORT, 'El registro es de solo lectura'); END;
             CREATE TABLE IF NOT EXISTS restaurant_extras (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
                 price REAL NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
@@ -463,6 +477,7 @@ def init_db() -> None:
                             FROM restaurant_order_items_before_categories""")
             conn.execute("DROP TABLE restaurant_order_items_before_categories")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_restaurant_orders_date ON restaurant_orders(order_date,status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_restaurant_audit_date ON restaurant_audit_log(event_date,id)")
         jorge_seeded = conn.execute(
             "SELECT 1 FROM restaurant_app_settings WHERE setting_key='default_jorge_login_v1'"
         ).fetchone()
@@ -1500,6 +1515,10 @@ class AppHandler(BaseHTTPRequestHandler):
             if self.require_admin("staff"): self.restaurant_staff_admin(query)
         elif path == "/admin/personal-restaurante":
             if self.require_admin("staff"): self.restaurant_staff_admin(query)
+        elif path == "/admin/personal/editar":
+            if self.require_admin("staff"): self.restaurant_staff_edit_page(query)
+        elif path == "/admin/registro":
+            if self.require_admin("registro"): self.restaurant_audit_page(query)
         elif path == "/restaurante/login": self.restaurant_login_page(query)
         elif path == "/restaurante/logout": self.redirect("/restaurante/login", "restaurant_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
         elif path.startswith("/restaurante/"):
@@ -2100,6 +2119,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 destinations = [("dashboard", "/admin/dashboard"), ("personas", "/admin/personas"),
                                 ("resumen_visual", "/admin/resumen"), ("talma", "/admin/talma/"),
                                 ("policia", "/admin/policia/"), ("staff", "/admin/personal"),
+                                ("registro", "/admin/registro"),
                                 ("resumen", "/restaurante/resumen"), ("mesero", "/restaurante/mesa"), ("caja", "/restaurante/caja"),
                                 ("cocina", "/restaurante/cocina")]
                 target = next((href for key, href in destinations if key in permissions), "/admin")
@@ -2116,6 +2136,7 @@ class AppHandler(BaseHTTPRequestHandler):
             ("talma", "/admin/talma/", "TALMA"),
             ("policia", "/admin/policia/", "POLICÍA"),
             ("staff", "/admin/personal", "Personal"),
+            ("registro", "/admin/registro", "Registro"),
             ("mesa", "/restaurante/mesa", "Mesa"),
             ("caja", "/restaurante/caja", "Caja"),
             ("cocina", "/restaurante/cocina", "Cocina"),
@@ -2611,11 +2632,18 @@ class AppHandler(BaseHTTPRequestHandler):
         with db() as conn:
             staff = conn.execute("SELECT * FROM restaurant_employees ORDER BY display_name").fetchall()
             tables = conn.execute("SELECT * FROM restaurant_tables ORDER BY CAST(table_number AS INTEGER),table_number").fetchall()
-        rows = "".join(self.restaurant_staff_row(x) for x in staff) or '<tr><td colspan="6">Aún no hay empleados.</td></tr>'
+        rows = "".join(self.restaurant_staff_row(x) for x in staff) or '<tr><td colspan="7">Aún no hay empleados.</td></tr>'
         trows = "".join(f'<tr><td>Mesa {esc(t["table_number"])}</td><td>{"Activa" if t["active"] else "Inactiva"}</td><td><form method="post" action="/admin/mesa"><input type="hidden" name="id" value="{t["id"]}"><button name="accion" value="estado" class="btn small secondary">Cambiar estado</button></form></td></tr>' for t in tables) or '<tr><td colspan="3">No hay mesas configuradas.</td></tr>'
+        roles = ("mesero", "caja", "cocina")
+        role = query.get("rol", "mesero") if query.get("rol", "mesero") in roles else "mesero"
+        selected_permissions = [p for p in query.get("permisos", "").split(",") if p]
+        staff_notice = (f'<div class="notice error">{esc(query["error"])}</div>' if query.get("error") else
+                        f'<div class="notice ok">Cuenta creada. Usuario de acceso: <b>{esc(query.get("usuario", ""))}</b></div>' if query.get("ok") else
+                        '<div class="notice ok">Cambios guardados.</div>' if query.get("actualizado") else
+                        '<div class="notice ok">Cuenta eliminada.</div>' if query.get("eliminado") else "")
         body = f'''<main class="admin-dashboard"><div class="admin-titlebar"><div><h1>Personal</h1><p class="muted">Crea cuentas y elige a qué secciones puede entrar cada persona.</p></div></div>
-<section class="card"><h2>Añadir persona</h2><form method="post" action="/admin/personal/crear"><div class="grid grid2"><div><label>Nombre completo</label><input name="nombre" required maxlength="100"></div><div><label>Usuario de acceso (opcional)</label><input name="usuario" maxlength="50" placeholder="Se genera desde el nombre"></div><div><label>Contraseña inicial</label><input name="password" type="password" required minlength="8" autocomplete="new-password"></div><div><label>Sección inicial</label><select name="rol"><option value="mesero">Mesa</option><option value="caja">Caja</option><option value="cocina">Cocina</option></select></div></div><p><b>Permisos del sistema</b></p><div class="permissions-grid">{self.permission_checks()}</div><p><button>Crear cuenta</button></p></form></section>
-<section class="card"><h2>Empleados</h2><div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Usuario</th><th>Puesto</th><th>Permisos</th><th>Estado</th><th></th></tr></thead><tbody>{rows}</tbody></table></div></section>
+{staff_notice}<section class="card"><h2>Añadir persona</h2><form method="post" action="/admin/personal/crear"><div class="grid grid2"><div><label>Nombre completo</label><input name="nombre" required maxlength="100" value="{esc(query.get("nombre", ""))}"></div><div><label>Usuario de acceso (opcional)</label><input name="usuario" maxlength="50" placeholder="Se genera desde el nombre" value="{esc(query.get("usuario_input", ""))}"></div><div><label>Contraseña inicial</label><input name="password" type="password" required minlength="8" autocomplete="new-password"></div><div><label>Sección inicial</label><select name="rol"><option value="mesero" {"selected" if role=="mesero" else ""}>Mesa</option><option value="caja" {"selected" if role=="caja" else ""}>Caja</option><option value="cocina" {"selected" if role=="cocina" else ""}>Cocina</option></select></div></div><p><b>Permisos del sistema</b></p><div class="permissions-grid">{self.permission_checks(selected_permissions)}</div><p><button>Crear cuenta</button></p></form></section>
+<section class="card"><h2>Empleados</h2><p class="muted">Las contraseñas no se pueden consultar; se guardan protegidas. Usa “Modificar” para establecer una nueva.</p><div class="table-wrap"><table><thead><tr><th>Nombre</th><th>Usuario</th><th>Contraseña</th><th>Puesto</th><th>Permisos</th><th>Estado</th><th>Acciones</th></tr></thead><tbody>{rows}</tbody></table></div></section>
 <section class="card"><h2>Mesas</h2><form method="post" action="/admin/mesa" class="actions"><input type="hidden" name="accion" value="crear"><input name="numero" required placeholder="Número o nombre de mesa"><button>Añadir mesa</button></form><div class="table-wrap"><table><thead><tr><th>Mesa</th><th>Estado</th><th></th></tr></thead><tbody>{trows}</tbody></table></div></section></main>'''
         self.admin_section_page("Personal", body, "staff")
 
@@ -2625,7 +2653,7 @@ class AppHandler(BaseHTTPRequestHandler):
                 ("resumen_visual", "Resumen visual"), ("resumen", "Resumen restaurante"),
                 ("talma", "TALMA"), ("policia", "POLICÍA"),
                 ("staff", "Personal"), ("mesero", "Mesa"), ("caja", "Caja"),
-                ("cocina", "Cocina"))
+                ("cocina", "Cocina"), ("registro", "Registro"))
 
     def permission_checks(self, selected=()):
         selected = set(selected)
@@ -2636,32 +2664,170 @@ class AppHandler(BaseHTTPRequestHandler):
 
     def restaurant_staff_action(self, path):
         form = self.read_form()
+        actor = self.restaurant_employee() or {"display_name": "Administración"}
         try:
             if path.endswith("/permisos"):
                 allowed = {key for key, _ in self.permission_options()}
                 permissions = [p for p in form.get("permiso", "").split(",") if p in allowed]
                 if not permissions: raise ValueError("Selecciona al menos un permiso.")
-                with db() as conn: conn.execute("UPDATE restaurant_employees SET permissions=? WHERE id=?", (json.dumps(permissions), form.get("id")))
+                with db() as conn:
+                    employee = conn.execute("SELECT display_name FROM restaurant_employees WHERE id=?", (form.get("id"),)).fetchone()
+                    conn.execute("UPDATE restaurant_employees SET permissions=? WHERE id=?", (json.dumps(permissions), form.get("id")))
+                    if employee:
+                        self.record_restaurant_event(conn, actor, "Permisos actualizados", f"Permisos de {employee['display_name']} actualizados.")
             elif path.endswith("/crear"):
                 name = form.get("nombre", "").strip()
-                username = form.get("usuario", "").strip().lower() or police_username(name)
+                requested_username = form.get("usuario", "").strip().lower()
+                username = requested_username or police_username(name)
                 password = form.get("password", ""); role = form.get("rol", "")
                 allowed = {key for key, _ in self.permission_options()}
                 permissions = [p for p in form.get("permiso", "").split(",") if p in allowed]
                 if role not in ("mesero", "caja", "cocina") or len(password) < 8 or not username or len(name) < 2 or not permissions: raise ValueError("Completa el nombre, contraseña y al menos un permiso.")
+                if not re.fullmatch(r"[a-z0-9._-]{2,50}", username):
+                    raise ValueError("El usuario debe tener entre 2 y 50 caracteres: letras, números, punto, guion o guion bajo.")
                 salt = os.urandom(16); digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 180_000)
-                with db() as conn: conn.execute("INSERT INTO restaurant_employees(username,display_name,password_hash,password_salt,role,permissions,created_at) VALUES(?,?,?,?,?,?,?)", (username,name,digest.hex(),salt.hex(),role,json.dumps(permissions),now_iso()))
+                with db() as conn:
+                    if requested_username and conn.execute("SELECT 1 FROM restaurant_employees WHERE lower(username)=lower(?)", (username,)).fetchone():
+                        raise ValueError("Ese usuario ya está en uso. Escribe otro nombre de usuario.")
+                    if not requested_username:
+                        base = username
+                        suffix = 2
+                        while conn.execute("SELECT 1 FROM restaurant_employees WHERE lower(username)=lower(?)", (username,)).fetchone():
+                            username = f"{base}{suffix}"
+                            suffix += 1
+                    conn.execute("INSERT INTO restaurant_employees(username,display_name,password_hash,password_salt,role,permissions,created_at) VALUES(?,?,?,?,?,?,?)", (username,name,digest.hex(),salt.hex(),role,json.dumps(permissions),now_iso()))
+                    self.record_restaurant_event(conn, actor, "Personal creado", f"Cuenta de {name} creada con usuario {username}.")
+                self.redirect("/admin/personal?" + urlencode({"ok": "1", "usuario": username}))
+                return
+            elif path.endswith("/editar"):
+                employee_id = form.get("id", "")
+                name = form.get("nombre", "").strip()
+                username = form.get("usuario", "").strip().lower()
+                role = form.get("rol", "")
+                password = form.get("password", "")
+                allowed = {key for key, _ in self.permission_options()}
+                permissions = [p for p in form.get("permiso", "").split(",") if p in allowed]
+                if not employee_id.isdigit() or len(name) < 2 or not re.fullmatch(r"[a-z0-9._-]{2,50}", username):
+                    raise ValueError("Revisa el nombre y el usuario de acceso.")
+                if role not in ("mesero", "caja", "cocina") or not permissions:
+                    raise ValueError("Selecciona un puesto y al menos un permiso.")
+                if password and len(password) < 8:
+                    raise ValueError("La contraseña nueva debe tener al menos 8 caracteres.")
+                with db() as conn:
+                    existing = conn.execute("SELECT id,display_name,username FROM restaurant_employees WHERE id=?", (employee_id,)).fetchone()
+                    if not existing:
+                        raise ValueError("No se encontró esa cuenta.")
+                    duplicate = conn.execute("SELECT 1 FROM restaurant_employees WHERE lower(username)=lower(?) AND id<>?", (username, employee_id)).fetchone()
+                    if duplicate:
+                        raise ValueError("Ese usuario ya está en uso. Escribe otro nombre de usuario.")
+                    if password:
+                        salt = os.urandom(16)
+                        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 180_000)
+                        conn.execute("UPDATE restaurant_employees SET display_name=?,username=?,role=?,permissions=?,password_hash=?,password_salt=? WHERE id=?",
+                                     (name, username, role, json.dumps(permissions), digest.hex(), salt.hex(), employee_id))
+                    else:
+                        conn.execute("UPDATE restaurant_employees SET display_name=?,username=?,role=?,permissions=? WHERE id=?",
+                                     (name, username, role, json.dumps(permissions), employee_id))
+                    changes = "Datos y permisos actualizados" + ("; contraseña cambiada" if password else "")
+                    self.record_restaurant_event(conn, actor, "Personal modificado", f"{changes} para {existing['display_name']} ({existing['username']}) → {name} ({username}).")
+                self.redirect("/admin/personal?actualizado=1")
+                return
+            elif path.endswith("/eliminar"):
+                employee_id = form.get("id", "")
+                if not employee_id.isdigit():
+                    raise ValueError("Cuenta no válida.")
+                actor_is_admin = actor.get("is_admin", False) if isinstance(actor, dict) else False
+                actor_id = actor.get("id") if isinstance(actor, dict) else actor["id"]
+                if not actor_is_admin and str(actor_id) == employee_id:
+                    raise ValueError("No puedes eliminar la cuenta que estás usando.")
+                with db() as conn:
+                    employee = conn.execute("SELECT display_name,username FROM restaurant_employees WHERE id=?", (employee_id,)).fetchone()
+                    if not employee:
+                        raise ValueError("No se encontró esa cuenta.")
+                    self.record_restaurant_event(conn, actor, "Personal eliminado", f"Cuenta de {employee['display_name']} ({employee['username']}) eliminada.")
+                    conn.execute("DELETE FROM restaurant_employees WHERE id=?", (employee_id,))
+                self.redirect("/admin/personal?eliminado=1")
+                return
             else:
-                with db() as conn: conn.execute("UPDATE restaurant_employees SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE id=?", (form.get("id"),))
+                with db() as conn:
+                    employee = conn.execute("SELECT display_name,active FROM restaurant_employees WHERE id=?", (form.get("id"),)).fetchone()
+                    conn.execute("UPDATE restaurant_employees SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE id=?", (form.get("id"),))
+                    if employee:
+                        self.record_restaurant_event(conn, actor, "Estado de personal actualizado", f"Cuenta de {employee['display_name']} {'desactivada' if employee['active'] else 'activada'}.")
             self.redirect("/admin/personal")
         except (sqlite3.IntegrityError, ValueError) as error:
+            if path.endswith("/crear"):
+                message = "Ese usuario ya está en uso. Escribe otro nombre de usuario." if isinstance(error, sqlite3.IntegrityError) else str(error)
+                state = {"error": message, "nombre": form.get("nombre", ""), "usuario_input": form.get("usuario", ""),
+                         "rol": form.get("rol", "mesero"), "permisos": form.get("permiso", "")}
+                self.redirect("/admin/personal?" + urlencode(state))
+                return
+            if path.endswith("/editar"):
+                state = {"id": form.get("id", ""), "error": str(error), "nombre": form.get("nombre", ""),
+                         "usuario": form.get("usuario", ""), "rol": form.get("rol", "mesero"),
+                         "permisos": form.get("permiso", "")}
+                self.redirect("/admin/personal/editar?" + urlencode(state))
+                return
             body = f'<main class="wrap"><div class="card"><h1>No se pudo guardar</h1><p>{esc(str(error) or "El usuario ya existe.")}</p><a href="/admin/personal">Volver</a></div></main>'; self.send_html(page("Error", body), 400)
+
+    def restaurant_staff_edit_page(self, query):
+        employee_id = query.get("id", "")
+        with db() as conn:
+            employee = conn.execute("SELECT * FROM restaurant_employees WHERE id=?", (employee_id,)).fetchone() if employee_id.isdigit() else None
+        if not employee:
+            body = '<main class="wrap narrow"><div class="card"><h1>No se encontró esa cuenta</h1><a href="/admin/personal">Volver a Personal</a></div></main>'
+            self.send_html(page("Personal", body), 404)
+            return
+        name = query.get("nombre", employee["display_name"])
+        username = query.get("usuario", employee["username"])
+        role = query.get("rol", employee["role"])
+        if role not in ("mesero", "caja", "cocina"): role = "mesero"
+        raw_permissions = query.get("permisos")
+        permissions = raw_permissions.split(",") if raw_permissions is not None else json.loads(employee["permissions"])
+        notice = f'<div class="notice error">{esc(query["error"])}</div>' if query.get("error") else ""
+        body = f'''<main class="admin-dashboard"><div class="admin-titlebar"><div><h1>Modificar personal</h1><p class="muted">{esc(employee["display_name"])} · deja la contraseña vacía para conservarla.</p></div></div>{notice}
+<section class="card"><form method="post" action="/admin/personal/editar"><input type="hidden" name="id" value="{employee["id"]}"><div class="grid grid2"><div><label>Nombre completo</label><input name="nombre" required maxlength="100" value="{esc(name)}"></div><div><label>Usuario de acceso</label><input name="usuario" required maxlength="50" value="{esc(username)}"></div><div><label>Contraseña protegida</label><input type="text" value="No se puede consultar" disabled></div><div><label>Establecer nueva contraseña (opcional)</label><input name="password" type="password" minlength="8" autocomplete="new-password" placeholder="Mínimo 8 caracteres"></div><div><label>Puesto</label><select name="rol"><option value="mesero" {"selected" if role=="mesero" else ""}>Mesa</option><option value="caja" {"selected" if role=="caja" else ""}>Caja</option><option value="cocina" {"selected" if role=="cocina" else ""}>Cocina</option></select></div></div><p><b>Permisos del sistema</b></p><div class="permissions-grid">{self.permission_checks(permissions)}</div><p><button>Guardar cambios</button> <a class="btn secondary" href="/admin/personal">Cancelar</a></p></form></section></main>'''
+        self.admin_section_page("Modificar personal", body, "staff")
+
+    @staticmethod
+    def record_restaurant_event(conn, actor, action, details):
+        event_at = now_iso()
+        actor_name = actor if isinstance(actor, str) else actor.get("display_name", "Administración") if isinstance(actor, dict) else actor["display_name"]
+        conn.execute(
+            "INSERT INTO restaurant_audit_log(event_at,event_date,actor,action,details) VALUES(?,?,?,?,?)",
+            (event_at, event_at[:10], actor_name, action, details),
+        )
+
+    def restaurant_audit_page(self, query):
+        selected_date = query.get("fecha", today_iso())
+        try:
+            datetime.strptime(selected_date, "%Y-%m-%d")
+        except ValueError:
+            selected_date = today_iso()
+        search = query.get("buscar", "").strip()[:120]
+        sql = "SELECT * FROM restaurant_audit_log WHERE event_date=?"
+        params = [selected_date]
+        if search:
+            sql += " AND (actor LIKE ? OR action LIKE ? OR details LIKE ?)"
+            term = f"%{search}%"
+            params.extend((term, term, term))
+        sql += " ORDER BY id DESC"
+        with db() as conn:
+            events = conn.execute(sql, params).fetchall()
+        rows = "".join(
+            f'<tr><td>{esc(event["event_at"][11:19])}</td><td>{esc(event["action"])}</td><td>{esc(event["details"])}</td><td>{esc(event["actor"])}</td></tr>'
+            for event in events
+        ) or '<tr><td colspan="4">No hay movimientos para esta fecha y búsqueda.</td></tr>'
+        body = f'''<main class="admin-dashboard"><div class="admin-titlebar"><div><h1>Registro</h1><p class="muted">Historial de movimientos del restaurante. Los eventos guardados no se pueden modificar desde el sistema.</p></div></div>
+<section class="card"><form method="get" action="/admin/registro" class="actions"><div><label for="registro-fecha">Día</label><input id="registro-fecha" type="date" name="fecha" value="{esc(selected_date)}"></div><div><label for="registro-buscar">Buscar en el registro</label><input id="registro-buscar" name="buscar" value="{esc(search)}" maxlength="120" placeholder="Mesa, persona, acción..."></div><button>Buscar</button><a class="btn secondary" href="/admin/registro">Limpiar</a></form></section>
+<section class="card"><p class="muted">{len(events)} movimiento(s) · {esc(selected_date)}</p><div class="table-wrap"><table><thead><tr><th>Hora</th><th>Acción</th><th>Detalle</th><th>Realizado por</th></tr></thead><tbody>{rows}</tbody></table></div></section></main>'''
+        self.admin_section_page("Registro", body, "registro")
 
     def restaurant_staff_row(self, employee):
         permissions = set(json.loads(employee["permissions"]))
         checks = self.permission_checks(permissions)
         role_label = "Mesa" if employee["role"] == "mesero" else employee["role"].title()
-        return f'<tr><td>{esc(employee["display_name"])}</td><td>{esc(employee["username"])}</td><td>{role_label}</td><td><form method="post" action="/admin/personal/permisos"><input type="hidden" name="id" value="{employee["id"]}"><div class="permissions-grid">{checks}</div><button class="btn small secondary">Guardar permisos</button></form></td><td>{"Activo" if employee["active"] else "Inactivo"}</td><td><form method="post" action="/admin/personal/estado"><input type="hidden" name="id" value="{employee["id"]}"><button class="btn small secondary">{"Desactivar" if employee["active"] else "Activar"}</button></form></td></tr>'
+        return f'''<tr><td>{esc(employee["display_name"])}</td><td>{esc(employee["username"])}</td><td><span aria-label="Contraseña protegida">••••••••</span></td><td>{role_label}</td><td><form method="post" action="/admin/personal/permisos"><input type="hidden" name="id" value="{employee["id"]}"><div class="permissions-grid">{checks}</div><button class="btn small secondary">Guardar permisos</button></form></td><td>{"Activo" if employee["active"] else "Inactivo"}</td><td><div class="actions"><a class="btn small secondary" href="/admin/personal/editar?id={employee["id"]}">Modificar</a><form method="post" action="/admin/personal/estado"><input type="hidden" name="id" value="{employee["id"]}"><button class="btn small secondary">{"Desactivar" if employee["active"] else "Activar"}</button></form><form method="post" action="/admin/personal/eliminar" onsubmit="return confirm('¿Eliminar permanentemente esta cuenta de personal?');"><input type="hidden" name="id" value="{employee["id"]}"><button class="btn small danger">Eliminar</button></form></div></td></tr>'''
 
     def restaurant_table_action(self):
         form = self.read_form()
@@ -2681,6 +2847,7 @@ class AppHandler(BaseHTTPRequestHandler):
             ("talma", "/admin/talma/", "TALMA"),
             ("policia", "/admin/policia/", "POLICÍA"),
             ("staff", "/admin/personal", "Personal"),
+            ("registro", "/admin/registro", "Registro"),
             ("mesero", "/restaurante/mesa", "Mesa"),
             ("caja", "/restaurante/caja", "Caja"),
             ("cocina", "/restaurante/cocina", "Cocina"),
@@ -2842,6 +3009,14 @@ class AppHandler(BaseHTTPRequestHandler):
                 "INSERT INTO restaurant_order_items(order_id,category,item_name,quantity,unit_price) VALUES(?,?,?,?,?)",
                 [(cursor.lastrowid, category, name, quantity, price) for category, name, quantity, price in items],
             )
+            item_summary = ", ".join(
+                f"{quantity} × {name.removeprefix(MENU_ENTRY_DETAIL_PREFIX).removeprefix(MENU_SECOND_DETAIL_PREFIX)}"
+                for category, name, quantity, price in items if name != MENU_SALE_MARKER
+            )
+            self.record_restaurant_event(
+                conn, employee, "Comanda creada",
+                f"Comanda #{cursor.lastrowid} de mesa {table} creada" + (" para llevar" if takeaway else "") + f". {item_summary}.",
+            )
         self.redirect("/restaurante/mesa?ok=1")
 
     def cashier_page(self, employee, query):
@@ -2878,6 +3053,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
     def save_restaurant_prices(self, employee):
         form = self.read_form()
+        changes = []
         with db() as conn:
             for key in RESTAURANT_PRICE_KEYS:
                 raw = form.get(f"precio_config|{key}")
@@ -2891,7 +3067,11 @@ class AppHandler(BaseHTTPRequestHandler):
                 if not 0 <= price <= 10000:
                     self.redirect(f"/restaurante/caja?{urlencode({'error':'Los precios deben estar entre S/ 0 y S/ 10 000.'})}")
                     return
-                conn.execute("INSERT INTO restaurant_app_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (f"restaurant_price_{key}", f"{price:.2f}"))
+                setting_key = f"restaurant_price_{key}"
+                previous = conn.execute("SELECT setting_value FROM restaurant_app_settings WHERE setting_key=?", (setting_key,)).fetchone()
+                if previous and float(previous["setting_value"]) != price:
+                    changes.append(f"{key}: S/ {float(previous['setting_value']):.2f} → S/ {price:.2f}")
+                conn.execute("INSERT INTO restaurant_app_settings(setting_key,setting_value) VALUES(?,?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", (setting_key, f"{price:.2f}"))
             for key, value in form.items():
                 if key.startswith("extra_price|"):
                     try:
@@ -2901,6 +3081,9 @@ class AppHandler(BaseHTTPRequestHandler):
                     if 0 <= price <= 10000:
                         category = form.get(f"extra_category|{ident}", "extra")
                         if category in ("extra", "bebida"):
+                            previous = conn.execute("SELECT name,price,category FROM restaurant_extras WHERE id=? AND active=1", (ident,)).fetchone()
+                            if previous and (float(previous["price"] or 0) != price or previous["category"] != category):
+                                changes.append(f"{previous['name']}: S/ {float(previous['price'] or 0):.2f} → S/ {price:.2f}; tipo {category}")
                             conn.execute("UPDATE restaurant_extras SET price=?,category=? WHERE id=? AND active=1", (price,category,ident))
             extra_name = form.get("extra_nombre", "").strip()
             if extra_name:
@@ -2915,9 +3098,15 @@ class AppHandler(BaseHTTPRequestHandler):
                     return
                 existing = conn.execute("SELECT id FROM restaurant_extras WHERE lower(name)=lower(?)", (extra_name,)).fetchone()
                 if existing:
+                    previous = conn.execute("SELECT price,category FROM restaurant_extras WHERE id=?", (existing["id"],)).fetchone()
+                    if float(previous["price"] or 0) != extra_price or previous["category"] != category or not conn.execute("SELECT active FROM restaurant_extras WHERE id=?", (existing["id"],)).fetchone()["active"]:
+                        changes.append(f"{extra_name}: actualizado a S/ {extra_price:.2f} ({category})")
                     conn.execute("UPDATE restaurant_extras SET price=?,category=?,active=1 WHERE id=?", (extra_price,category,existing["id"]))
                 else:
                     conn.execute("INSERT INTO restaurant_extras(name,price,category,created_at) VALUES(?,?,?,?)", (extra_name,extra_price,category,now_iso()))
+                    changes.append(f"Producto {extra_name} agregado: S/ {extra_price:.2f} ({category})")
+            if changes:
+                self.record_restaurant_event(conn, employee, "Precios o productos actualizados", "; ".join(changes))
         self.redirect("/restaurante/caja?ok=1")
 
     def toggle_restaurant_order_paid(self, employee):
@@ -2932,7 +3121,11 @@ class AppHandler(BaseHTTPRequestHandler):
             if not existing:
                 self.redirect(f"/restaurante/caja?{urlencode({'error':'No se encontró la comanda de hoy.'})}")
                 return
-            conn.execute("UPDATE restaurant_orders SET paid=? WHERE id=?", (0 if existing["paid"] else 1, int(order_id)))
+            new_paid = 0 if existing["paid"] else 1
+            order = conn.execute("SELECT table_number FROM restaurant_orders WHERE id=?", (int(order_id),)).fetchone()
+            conn.execute("UPDATE restaurant_orders SET paid=? WHERE id=?", (new_paid, int(order_id)))
+            self.record_restaurant_event(conn, employee, "Pago actualizado",
+                                         f"Comanda #{order_id} de mesa {order['table_number']}: {('marcada pagada' if new_paid else 'marcada pendiente')}.")
         self.redirect("/restaurante/caja?pago=actualizado")
 
     def delete_restaurant_order(self, employee):
@@ -2941,6 +3134,12 @@ class AppHandler(BaseHTTPRequestHandler):
             self.redirect(f"/restaurante/caja?{urlencode({'error':'Comanda no válida.'})}")
             return
         with db() as conn:
+            order = conn.execute("SELECT table_number FROM restaurant_orders WHERE id=? AND order_date=?", (int(order_id), today_iso())).fetchone()
+            if not order:
+                self.redirect(f"/restaurante/caja?{urlencode({'error':'No se encontró la comanda de hoy.'})}")
+                return
+            self.record_restaurant_event(conn, employee, "Comanda eliminada",
+                                         f"Comanda #{order_id} de mesa {order['table_number']} eliminada. Se quitó de Cocina si seguía pendiente.")
             cursor = conn.execute(
                 "DELETE FROM restaurant_orders WHERE id=? AND order_date=?", (int(order_id), today_iso())
             )
@@ -3032,7 +3231,12 @@ class AppHandler(BaseHTTPRequestHandler):
         self.restaurant_shell("Resumen", body, employee, "resumen")
 
     def update_restaurant_order_status(self, employee):
-        with db() as conn: conn.execute("UPDATE restaurant_orders SET status='lista' WHERE id=? AND status='abierta'",(self.read_form().get("id"),))
+        order_id = self.read_form().get("id", "")
+        with db() as conn:
+            order = conn.execute("SELECT table_number FROM restaurant_orders WHERE id=? AND status='abierta'", (order_id,)).fetchone()
+            cursor = conn.execute("UPDATE restaurant_orders SET status='lista' WHERE id=? AND status='abierta'", (order_id,))
+            if cursor.rowcount and order:
+                self.record_restaurant_event(conn, employee, "Comanda lista", f"Comanda #{order_id} de mesa {order['table_number']} marcada como lista en Cocina.")
         self.redirect("/restaurante/cocina")
 
     def admin_dashboard(self, query: dict[str, str]) -> None:
